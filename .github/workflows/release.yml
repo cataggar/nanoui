@@ -15,7 +15,7 @@ permissions:
 # The compiler: wazig, a Zig 0.17.1 (https://github.com/wazig-dev/wazig),
 # installed with ghr as `zig`.
 env:
-  WAZIG: wazig-dev/wazig@v1.0.0-beta.2
+  WAZIG_RELEASE: wazig-dev/wazig@v1.0.0-beta.2
 
 concurrency:
   group: release-${{ github.ref }}
@@ -33,7 +33,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         with:
-          tools: ${{ env.WAZIG }} ?alias=wazig:zig
+          tools: ${{ env.WAZIG_RELEASE }} ?alias=wazig:zig
       - name: Check the version
         run: sh tools/version.sh --check "$GITHUB_REF_NAME"
       - run: zig build lines
