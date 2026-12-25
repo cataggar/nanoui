@@ -16,7 +16,11 @@ const ios_frameworks = [_][]const u8{ "UIKit", "CoreLocation", "MapKit", "Metal"
 
 const metal_embed_frameworks = [_][]const u8{ "Foundation", "Metal", "QuartzCore", "CoreGraphics", "CoreFoundation" };
 
+/// For an app's own build script too (`tools/wazig_llvm.zig` says why).
+pub const useLlvmForWazig = @import("tools/wazig_llvm.zig").useLlvm;
+
 pub fn build(b: *std.Build) void {
+    defer useLlvmForWazig(b);
     const raw_target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const portable = b.option(bool, "portable", "Use portable text and CPU rendering instead of native rasterization (for tests)") orelse false;

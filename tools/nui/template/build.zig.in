@@ -7,6 +7,7 @@ pub fn build(b: *std.Build) void {
     const filters = b.option([]const []const u8, "test-filter", "Run only the tests whose names contain this") orelse &.{};
 
     const nanoui_pkg = @import("nanoui");
+    defer nanoui_pkg.useLlvmForWazig(b);
     const os = target.result.os.tag;
     const is_wasi = os == .wasi;
     const nanoui_dep = b.dependency("nanoui", .{
