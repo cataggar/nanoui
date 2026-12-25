@@ -77,17 +77,18 @@ ghr install wazig-dev/wazig@v1.0.0-beta.2 '?alias=wazig:zig'
 - [`37bd0d4e53`](https://github.com/cataggar/nanoui/commit/37bd0d4e53364e2192f2bed061b12e852df8c6b4) — `feat(web): support wazig (-fno-llvm +simd128), WASI tests, and Wasm optimizations` ([#12](https://github.com/cataggar/nanoui/pull/12))
 
 ### Key changes
-- **Workflows:** `WAZIG` at the top of `ci.yml` and `release.yml` names the version. A `wazig` job builds the web targets with wazig's own WebAssembly backend and runs the tests in Wasmtime.
+- **Workflows:** `WAZIG_RELEASE` at the top of `ci.yml` and `release.yml` names the version. A `wazig` job builds the web targets with wazig's own WebAssembly backend and runs the tests in Wasmtime.
 - **`tools/wazig/`:** a Python driver that runs `build.zig` in Wasmtime and compiles with `-fno-llvm`. `WAZIG_LLVM=1` uses LLVM.
+- **`tools/wazig_llvm.zig`** builds x86_64 with LLVM when the compiler is wazig. v1.0.0-beta.2's own x86_64 backend, the default for Debug on Linux, gets some float comparisons wrong. An app's `build.zig` needs `defer @import("nanoui").useLlvmForWazig(b);` for the same reason, and `nui start` writes it.
 - **`tools/ios/zig-lib.sh`** knows wazig's standard library. Like Zig's, it says that iOS can replace its process image, and has to be patched.
 - **`tools/check-snapshot.sh`** accepts 0.17.0 and 0.17.1.
 
 ### Affected files
 - `.github/workflows/ci.yml`, `.github/workflows/release.yml`
-- `tools/wazig/{build.py,configurer.zig,json.zig}`, `tools/ios/zig-lib.sh`, `tools/check-snapshot.sh`
+- `tools/wazig/{build.py,configurer.zig,json.zig}`, `tools/wazig_llvm.zig`, `tools/ios/zig-lib.sh`, `tools/check-snapshot.sh`
 
 ### Upstream
-Keep it here, except for `check-snapshot.sh` accepting 0.17.1. The iOS patch belongs in wazig itself: with `.ios` in `std.process.can_replace`, neither project needs the script for wazig.
+Keep it here, except for `check-snapshot.sh` accepting 0.17.1. The x86_64 and iOS fixes belong in wazig itself. For iOS, with `.ios` in `std.process.can_replace`, the script is not needed for wazig.
 
 ---
 

@@ -14,6 +14,7 @@
     },
     .paths = .{
         "tools/build_helpers.zig",
+        "tools/wazig_llvm.zig",
         "tools/embed_build.zig",
         "tools/web/build.zig",
         "tools/web/dts_gen.zig",

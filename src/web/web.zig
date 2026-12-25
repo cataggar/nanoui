@@ -157,8 +157,6 @@ pub const Surface = struct {
     pending_text_valid: bool = false,
     clipboard_wrote: bool = false,
     ime_state: [8]f32 = @splat(0),
-    key_text: [4]u8 = undefined,
-    text_op: [1]@import("../ui/input.zig").TextOp = undefined,
     frame_log: ?ui.FrameLog = null,
     last_record: u32 = 0xffffffff,
 
@@ -432,6 +430,9 @@ test "web surface mounts, handles pointer and IME exports, and snapshots on WASI
         extern fn nanoui_web_input_ptr(len: usize) usize;
         extern fn nanoui_web_ime_set_marked(len: usize, sel_start_utf16: u32, sel_end_utf16: u32) void;
         extern fn nanoui_web_ime_commit(len: usize) void;
+        extern fn nanoui_web_key(kind: u32, code: u32, mods: u32, typed: u32) u32;
+        extern fn nanoui_web_text_buffer() [*]u8;
+        extern fn nanoui_web_text(id: u64, len: usize, cut: bool) void;
         extern fn nanoui_web_ime_info(out_ptr: [*]u32) u32;
         extern fn nanoui_web_snapshot() usize;
         extern fn nanoui_web_frames() u32;
@@ -469,6 +470,14 @@ test "web surface mounts, handles pointer and IME exports, and snapshots on WASI
     ext.nanoui_web_ime_commit(composing.len);
     _ = ext.nanoui_web_frame(48);
     try std.testing.expectEqualStrings("かな", demo.buf.text());
+
+    // The focus moves from the canvas to a DOM editor between two letters,
+    // and both reach one frame: they stay in order.
+    _ = ext.nanoui_web_key(0, 'x', 0, 'x');
+    ext.nanoui_web_text_buffer()[0] = 'y';
+    ext.nanoui_web_text(active.?.ctx.focus, 1, false);
+    _ = ext.nanoui_web_frame(56);
+    try std.testing.expectEqualStrings("かなxy", demo.buf.text());
     ext.nanoui_web_pointer(0, 20, 60, 0, 0, 0);
     _ = ext.nanoui_web_frame(64);
     try std.testing.expect(ext.nanoui_web_snapshot() != 0);

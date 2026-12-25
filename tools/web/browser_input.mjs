@@ -61,9 +61,9 @@ export async function runWebGL2AndInputSuite(browser, baseUrl, comparePage) {
     await page.mouse.click(207, 185);
     await page.waitForTimeout(300);
     assert.equal(await page.evaluate(() => Number(window.nanoui.exports.counter_value())), 1);
-    const gen = await page.evaluate(() => window.nanoui.gpu.generation);
+    const { gen, drawn } = await page.evaluate(() => ({ gen: window.nanoui.gpu.generation, drawn: window.nanoui.gpu.stats.frames }));
     await page.evaluate(() => window.nanoui.host.debugLoseDevice());
-    await page.waitForFunction(g => window.nanoui.gpu.generation > g, gen);
+    await page.waitForFunction(b => window.nanoui.gpu.generation > b.gen && window.nanoui.gpu.stats.frames > b.drawn, { gen, drawn });
     await page.waitForTimeout(300);
     assert.ok((await comparePage(page)).mean < 0.05, "WebGL2 recovers from webglcontextlost");
     await page.evaluate(async () => {

@@ -39,7 +39,7 @@ pub fn flushPendingKeyToOps(s: anytype) void {
     }
 }
 
-fn dupeOpString(s: anytype, src: []const u8) ?[]const u8 {
+pub fn dupeOpString(s: anytype, src: []const u8) ?[]const u8 {
     if (src.len == 0) return "";
     const dup = s.gpa.dupe(u8, src) catch return null;
     s.op_strings.append(s.gpa, dup) catch {

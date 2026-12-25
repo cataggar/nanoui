@@ -76,7 +76,8 @@ try {
   const resized=await compare();assert.equal(resized.width,1200);assert.equal(resized.height,800);assert.ok(resized.mean<0.05);
   const generation=await page.evaluate(()=>window.nanoui.gpu.generation);
   await page.evaluate(()=>window.nanoui.host.debugLoseDevice());
-  await page.waitForFunction(g=>window.nanoui.gpu.generation>g,generation);
+  // The new device compiles its pipelines before it draws: wait for the frame.
+  await page.waitForFunction(g=>window.nanoui.gpu.generation>g&&window.nanoui.gpu.stats.frames>0,generation);
   await page.waitForTimeout(500);
   { const result=await compare(); console.log(result); assert.ok(result.mean<0.05); }
   await page.evaluate(async()=>{await window.nanoui.gpu.check();window.nanoui.destroy();if(window.nanoui.gpu.objects.size!==1)throw Error('GPU handle leak');});
