@@ -4,7 +4,7 @@
 
 <h1 align="center">nanoui</h1>
 
-<p align="center">Desktop and mobile apps in Zig, with native UI drawn on the GPU or a web frontend.</p>
+<p align="center">Desktop and mobile apps in Zig, with native UI drawn on the GPU or a web frontend.<br><sub>A fork of <a href="https://github.com/justrach/nanoui">justrach/nanoui</a>: <a href="docs/fork-changes.md">what it changes</a>.</sub></p>
 
 <p align="center"><sub>Meet Nano. <a href="docs/images/nano-transparent.png">Transparent PNG</a> · <a href="docs/images/nano-paper.png">Original paper illustration</a></sub></p>
 

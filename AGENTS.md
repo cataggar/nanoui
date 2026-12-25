@@ -211,6 +211,7 @@ tools/android/        APKs (apk.zig: the SDK, the manifest and theme.zig's theme
 tools/web/            wasm32-wasi (+simd128) build helpers, WebGPU/WebGL2 parity & browser tests, headless bench
 tools/wazig/          LLVM-free wazig + Wasmtime build and test driver (json.zig, configurer.zig, build.py)
 tools/embed_build.zig -Dbackend=none embedded steps, wasm32-freestanding zero-import verifier, WASI reactor
+docs/fork-changes.md  how this fork differs from upstream, area by area: update it with a change to that
 docs/embedding.md     render packet contract, 192-byte Instance layout, blending, and Host lifecycle
 examples/             hello (webview), counter and gallery (native UI), menu (safe triangle), browser (local and remote pages),
                       embedded (headless Host)
