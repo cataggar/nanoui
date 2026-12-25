@@ -2,6 +2,7 @@
 const std = @import("std");
 const web = @import("web.zig");
 const ui = @import("../ui/ui.zig");
+const exports_input = @import("exports_input.zig");
 
 const host = if (@import("builtin").is_test) struct {
     fn semantics_enabled() bool {
@@ -103,19 +104,21 @@ export fn nanoui_web_text(id: u64, len: usize, cut: bool) void {
     const s = web.active orelse return;
     const f = s.ctx.focused_text orelse return;
     if (s.ctx.focus != id or f.id != id or len > text_bytes.len) return;
-    if (cut) {
+    // What the canvas typed before the DOM editor took the focus comes first.
+    exports_input.flushPendingKeyToOps(s);
+    const op: ui.TextOp = if (cut) cut: {
         const lo = @min(f.anchor, f.caret);
         const hi = @max(f.anchor, f.caret);
         if (s.ctx.focused_password or hi > f.text.len or lo == hi or
             !std.mem.eql(u8, f.text[lo..hi], text_bytes[0..len])) return;
-        s.text_op[0] = .{ .command = .cut };
-    } else {
+        break :cut .{ .command = .cut };
+    } else insert: {
         const bytes = text_bytes[0..len];
         if (!std.unicode.utf8ValidateSlice(bytes) or len == 0) return;
-        s.text_op[0] = .{ .insert = bytes };
-    }
-    s.ctx.input.ops = &s.text_op;
-    s.ctx.input.ops_field = id;
+        break :insert .{ .insert = exports_input.dupeOpString(s, bytes) orelse return };
+    };
+    s.pending_ops.append(s.gpa, op) catch return;
+    s.pending_text_valid = false;
     s.requestFrame();
 }
 
