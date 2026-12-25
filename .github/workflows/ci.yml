@@ -12,6 +12,12 @@ on:
 
 permissions:
   contents: read
+  attestations: read # ghr checks what it installs
+
+# The compiler: wazig, a Zig 0.17.1 (https://github.com/wazig-dev/wazig),
+# installed with ghr as `zig`.
+env:
+  WAZIG: wazig-dev/wazig@v1.0.0-beta.2
 
 jobs:
   security:
@@ -19,39 +25,39 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sh tools/check-security.sh
-      - uses: mlugg/setup-zig@v2
+      - name: Install wazig as zig
+        uses: cataggar/ghr/actions/install@v0.11.1
+        env:
+          GH_TOKEN: ${{ github.token }}
         with:
-          version: 0.17.0
+          tools: ${{ env.WAZIG }} ?alias=wazig:zig
       - run: zig build lines
       - run: zig build platform
 
   wazig:
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      attestations: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - name: Install wazig and Wasmtime
-        uses: cataggar/ghr/actions/install@v0.10.5
+        uses: cataggar/ghr/actions/install@v0.11.1
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         with:
           tools: |
-            cataggar/zig@v0.17.1-wazig.1
-            bytecodealliance/wasmtime@v50.0.1
+            ${{ env.WAZIG }}
+            bytecodealliance/wasmtime@v52.0.1
       - name: Cache wazig and Wasmtime
         uses: actions/cache@v4
         with:
           path: |
             .zig-cache/wazig-global
             ~/.cache/wasmtime
-          key: wazig1-${{ runner.os }}-${{ hashFiles('build.zig.zon', 'build.zig', 'tools/web/build.zig', 'tools/wazig/**') }}
+          key: wazig2-${{ runner.os }}-${{ hashFiles('build.zig.zon', 'build.zig', 'tools/**/*.zig', 'tools/wazig/**') }}
           restore-keys: |
-            wazig1-${{ runner.os }}-
+            wazig2-${{ runner.os }}-
       - name: Configure Wasmtime and Zig caches
         run: |
           mkdir -p "$HOME/.cache/wasmtime/cache" "$GITHUB_WORKSPACE/.zig-cache/wazig-global"
@@ -75,9 +81,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
+      - name: Install wazig as zig
+        uses: cataggar/ghr/actions/install@v0.11.1
+        env:
+          GH_TOKEN: ${{ github.token }}
         with:
-          version: 0.17.0
+          tools: ${{ env.WAZIG }} ?alias=wazig:zig
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -109,9 +118,12 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
+      - name: Install wazig as zig
+        uses: cataggar/ghr/actions/install@v0.11.1
+        env:
+          GH_TOKEN: ${{ github.token }}
         with:
-          version: 0.17.0
+          tools: ${{ env.WAZIG }} ?alias=wazig:zig
       - run: sh tools/check-snapshot.sh HEAD
       - run: sh tools/test-hooks.sh
       - run: zig build test
@@ -149,9 +161,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
+      - name: Install wazig as zig
+        uses: cataggar/ghr/actions/install@v0.11.1
+        env:
+          GH_TOKEN: ${{ github.token }}
         with:
-          version: 0.17.0
+          tools: ${{ env.WAZIG }} ?alias=wazig:zig
       - run: sh tools/test-hooks.sh
       - run: zig build test-embed
       - run: zig build run-embedded
@@ -224,9 +239,12 @@ jobs:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
+      - name: Install wazig as zig
+        uses: cataggar/ghr/actions/install@v0.11.1
+        env:
+          GH_TOKEN: ${{ github.token }}
         with:
-          version: 0.17.0
+          tools: ${{ env.WAZIG }} ?alias=wazig:zig
       - name: Snapshot checks in Git Bash
         shell: bash
         run: sh tools/check-snapshot.sh HEAD

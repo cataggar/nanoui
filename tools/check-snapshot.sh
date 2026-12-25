@@ -11,10 +11,14 @@ if [ "$1" = --staged ]; then
 else
     tree=$(git rev-parse --verify --end-of-options "$1^{tree}")
 fi
-if [ "$(zig version)" != 0.17.0 ]; then
-    echo 'nanoui: these checks require Zig 0.17.0' >&2
-    exit 1
-fi
+# wazig 1.0.0-beta.2 says 0.17.1, the Zig it is based on.
+case "$(zig version)" in
+    0.17.0 | 0.17.1) ;;
+    *)
+        echo 'nanoui: these checks require Zig 0.17.0 or 0.17.1' >&2
+        exit 1
+        ;;
+esac
 objects=$(git rev-parse --path-format=absolute --git-path objects)
 object_format=$(git rev-parse --show-object-format)
 work=$(mktemp -d "${TMPDIR:-/tmp}/nanoui-hooks.XXXXXXXX")

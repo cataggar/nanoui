@@ -26,8 +26,12 @@ lib fixed (`tools/ios/zig-lib.sh`), Android the Android SDK and NDK.
   comments and blank lines. Format Zig with `zig fmt` before checking the
   limit. Do not compress statements or remove useful comments and spacing
   to fit: split a coherent responsibility into another file instead.
-- **Zig 0.17.0.** Use its APIs (`std.process.Init`, `std.Io`, `@Fn`,
-  `std.lang.Type`'s `field_names`/`field_types`/`decl_names`), not older idioms.
+- **Zig 0.17.** CI and releases build with
+  [wazig](https://github.com/wazig-dev/wazig) v1.0.0-beta.2, a Zig 0.17.1
+  that stands in for `zig` (`ghr install wazig-dev/wazig@v1.0.0-beta.2
+  '?alias=wazig:zig'`). Use its APIs (`std.process.Init`, `std.Io`, `@Fn`,
+  `std.lang.Type`'s `field_names`/`field_types`/`decl_names`), not older
+  idioms.
 - **No C shims.** Native code is called directly: the Objective-C runtime
   through `src/objc.zig` (`objc.msg` builds each `objc_msgSend` prototype at
   comptime), C frameworks (CoreText, CoreGraphics, Metal, ImageIO,

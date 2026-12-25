@@ -62,8 +62,8 @@ zig build run-hello      # the webview example
 zig build test           # unit and widget tests
 ```
 
-You need Zig 0.17.0, plus the macOS SDK on a Mac (Xcode or the Command Line
-Tools). Linux apps need GTK 3, and WebKitGTK for web pages, only at run time.
+You need Zig 0.17 (or [wazig](docs/fork-changes.md#1-toolchain-wazig-in-place-of-zig), as CI here uses), plus the macOS SDK on a
+Mac (Xcode or the Command Line Tools). Linux apps need GTK 3, and WebKitGTK for web pages, only at run time.
 
 `--recursive` also fetches the apps, which live in their own repositories as
 submodules under `apps/`. To fetch them after a plain clone, run
@@ -441,8 +441,8 @@ A release build (`-Doptimize=ReleaseSmall`) is stripped of its local
 symbols as it is bundled: the counter is about 300 KB, the gallery about
 500 KB, the renderer, text and widgets in them.
 
-You need Xcode for the iOS SDK. Zig 0.17.0's std can't build programs for
-iOS as it ships: it takes iOS for a system that can replace its process
+You need Xcode for the iOS SDK. Zig 0.17's std can't build programs for
+iOS as it ships, nor can wazig 1.0.0-beta.2's: it takes iOS for a system that can replace its process
 image (`std.process.can_replace`). `tools/ios/zig-lib.sh` makes Zig's lib
 folder again out of links to it, with that one line fixed, and prints the
 `--zig-lib` flag that uses it (nothing, once Zig is fixed), which goes
