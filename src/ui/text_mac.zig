@@ -10,7 +10,10 @@ const objc = @import("../objc.zig");
 const cf = @import("cf.zig");
 const types = @import("types.zig");
 const atlas_mod = @import("atlas.zig");
+const color_glyph = @import("color_glyph_mac.zig");
+const simulator_emoji = @import("simulator_emoji.zig");
 const shaper = @import("shaper.zig");
+const ascii = @import("text_mac_fast.zig");
 const fonts = @import("fonts.zig");
 const utf8 = @import("utf8.zig");
 const stacks = @import("text_stack_mac.zig");
@@ -40,8 +43,6 @@ extern "c" fn CTRunGetPositions(run: *anyopaque, range: cf.CFRange, out: [*]objc
 extern "c" fn CTRunGetAttributes(run: *anyopaque) *anyopaque;
 extern "c" fn CTRunGetStringIndices(run: *anyopaque, range: cf.CFRange, out: [*]cf.CFIndex) void;
 extern "c" fn CFDictionaryGetValue(dict: *anyopaque, key: *const anyopaque) ?*anyopaque;
-extern "c" fn CFHash(ref: *anyopaque) usize;
-extern "c" fn CFEqual(a: *anyopaque, b: *anyopaque) bool;
 
 pub const Font = struct {
     ref: cf.CTFontRef,
@@ -68,24 +69,8 @@ pub const Layout = struct { width: f32, glyphs: []const Glyph };
 /// A line of wrapped text: a byte range and its width.
 pub const Line = struct { start: usize, end: usize, width: f32 };
 
-const FontKey = struct { size_bits: u32, weight: types.Weight, mono: bool, italic: bool, system: bool, tabular: bool, rounded: bool, serif: bool, has_at: bool, family: u64, css_weight: u16, stretch: u16 };
-
-fn fontKey(style: types.TextStyle) FontKey {
-    return .{
-        .size_bits = @bitCast(style.size),
-        .weight = style.weight,
-        .mono = style.mono,
-        .italic = style.italic,
-        .system = style.system_font,
-        .tabular = style.tabular,
-        .rounded = style.rounded and !style.mono,
-        .serif = style.serif and !style.mono,
-        .has_at = if (style.family) |f| std.mem.indexOfScalar(u8, f, '@') != null else false,
-        .family = if (style.family) |f| std.hash.Wyhash.hash(0x66, f) else 0,
-        .css_weight = style.css_weight,
-        .stretch = style.stretch,
-    };
-}
+const FontKey = ascii.FontKey;
+const fontKey = ascii.fontKey;
 
 pub const TextSystem = struct {
     gpa: std.mem.Allocator,
@@ -96,10 +81,10 @@ pub const TextSystem = struct {
     scale: f32 = 2,
     fonts: std.AutoHashMapUnmanaged(FontKey, Font) = .empty,
     /// Every font a run used, retained; glyphs refer to them by index.
-    run_fonts: std.ArrayList(cf.CTFontRef) = .empty,
-    /// Each run font's points of outline added (a bold it lacks).
-    run_strokes: std.ArrayList(f32) = .empty,
-    run_face_keys: std.ArrayList(u64) = .empty,
+    run_fonts: std.ArrayList(color_glyph.RunFont) = .empty,
+    /// Image keys stay distinct when a font index is reused after a cache flush.
+    color_font_generation: u64 = 0,
+    simulator_cascade: ?*anyopaque,
     /// The fonts of each style that names families (`TextStyle.family`).
     stacks: std.AutoHashMapUnmanaged(FontKey, ?*stacks.Stack) = .empty,
     /// Installed families by name.
@@ -111,8 +96,10 @@ pub const TextSystem = struct {
     /// The fast path's cached shaping of printable ASCII, by style key and run-font id.
     tables: std.AutoHashMapUnmanaged(FontKey, *shaper.Table) = .empty,
     font_tables: std.AutoHashMapUnmanaged(u16, *shaper.Table) = .empty,
-    layouts: std.AutoHashMapUnmanaged(u64, Layout) = .empty,
-    previous: std.AutoHashMapUnmanaged(u64, Layout) = .empty,
+    /// The last styles' tables, found without hashing a style (`text_mac_fast.zig`).
+    fast_cache: ascii.FastCache = .{},
+    layouts: types.IdMap(Layout) = .empty,
+    previous: types.IdMap(Layout) = .empty,
     wraps: @import("wrap_cache.zig").WrapCache(Line) = .{},
     scratch_glyphs: std.ArrayList(u16) = .empty,
     scratch_points: std.ArrayList(objc.CGPoint) = .empty,
@@ -131,7 +118,13 @@ pub const TextSystem = struct {
     glyph_snap: types.GlyphSnap = .nearest,
 
     pub fn init(gpa: std.mem.Allocator, device: objc.Object) TextSystem {
-        return .{ .gpa = gpa, .atlas = .init(gpa, device), .images = .{ .gpa = gpa }, .installed = .{ .gpa = gpa } };
+        return .{
+            .gpa = gpa,
+            .atlas = .init(gpa, device),
+            .images = .{ .gpa = gpa },
+            .installed = .{ .gpa = gpa },
+            .simulator_cascade = simulator_emoji.descriptor(),
+        };
     }
 
     pub fn deinit(self: *TextSystem) void {
@@ -146,10 +139,9 @@ pub const TextSystem = struct {
         }
         self.font_tables.deinit(self.gpa);
         self.tables.deinit(self.gpa);
-        for (self.run_fonts.items) |f| cf.CFRelease(f);
+        for (self.run_fonts.items) |f| cf.CFRelease(f.ref);
         self.run_fonts.deinit(self.gpa);
-        self.run_strokes.deinit(self.gpa);
-        self.run_face_keys.deinit(self.gpa);
+        if (self.simulator_cascade) |d| cf.CFRelease(d);
         self.dropStacks();
         self.stacks.deinit(self.gpa);
         self.installed.deinit();
@@ -187,7 +179,7 @@ pub const TextSystem = struct {
     }
 
     /// Drops every cached font, shaping and wrap.
-    fn dropCaches(self: *TextSystem) void {
+    pub fn dropCaches(self: *TextSystem) void {
         var fit = self.fonts.valueIterator();
         while (fit.next()) |f| cf.CFRelease(f.ref);
         self.fonts.clearRetainingCapacity();
@@ -198,10 +190,9 @@ pub const TextSystem = struct {
         }
         self.font_tables.clearRetainingCapacity();
         self.tables.clearRetainingCapacity();
-        for (self.run_fonts.items) |f| cf.CFRelease(f);
+        for (self.run_fonts.items) |f| cf.CFRelease(f.ref);
         self.run_fonts.clearRetainingCapacity();
-        self.run_strokes.clearRetainingCapacity();
-        self.run_face_keys.clearRetainingCapacity();
+        self.color_font_generation +%= 1;
         self.dropStacks();
         self.installed.clear();
         freeLayouts(self.gpa, &self.layouts);
@@ -214,15 +205,16 @@ pub const TextSystem = struct {
         var it = self.stacks.valueIterator();
         while (it.next()) |st| if (st.*) |x| x.destroy(self.gpa);
         self.stacks.clearRetainingCapacity();
+        self.fast_cache = .{};
     }
 
     /// Fonts came or went (`ui.registerFontFace`): family stacks and shaped runs
     /// go, while `run_fonts`, `tables`, `installed` and `atlas` stay warm.
     pub fn syncFonts(self: *TextSystem) void {
-        if (self.fonts_seen == registry.generation) return;
-        self.fonts_seen = registry.generation;
+        if (self.fonts_seen == registry.generation()) return;
+        self.fonts_seen = registry.generation();
         if (self.run_fonts.items.len > 4096) return self.dropCaches();
-        if (registry.only_scoped_at) {
+        if (registry.onlyScopedAt()) {
             self.evictScopedFonts();
             return;
         }
@@ -253,9 +245,10 @@ pub const TextSystem = struct {
         evictScopedLayouts(self.gpa, &self.layouts);
         evictScopedLayouts(self.gpa, &self.previous);
         self.wraps.clear(self.gpa);
+        self.fast_cache = .{};
     }
 
-    fn evictScopedLayouts(gpa: std.mem.Allocator, map: *std.AutoHashMapUnmanaged(u64, Layout)) void {
+    fn evictScopedLayouts(gpa: std.mem.Allocator, map: *types.IdMap(Layout)) void {
         var ks: std.ArrayList(u64) = .empty;
         defer ks.deinit(gpa);
         var it = map.keyIterator();
@@ -265,7 +258,7 @@ pub const TextSystem = struct {
 
     /// Whether every font brought so far is in what this measures with.
     pub fn fontsCurrent(self: *const TextSystem) bool {
-        return self.fonts_seen == registry.generation;
+        return self.fonts_seen == registry.generation();
     }
 
     /// Whether a name of a family list would find a font: brought, or installed.
@@ -285,7 +278,7 @@ pub const TextSystem = struct {
 
     /// Whether a family has a font and that font this character.
     pub fn familyHasChar(self: *TextSystem, name: []const u8, cp: u21) bool {
-        const st = self.stackOf(.{ .size = 16, .family = name }) orelse return false;
+        const st = self.stackOf(.{ .size = 16, .family = name, .system_font = true }) orelse return false;
         return st.pick(self.gpa, cp) != 0xff;
     }
 
@@ -294,12 +287,24 @@ pub const TextSystem = struct {
         return stacks.familyName(self.font(style).ref, buf);
     }
 
-    /// The fonts of a style that names families; null when it names none that exist.
+    /// An explicit family list wins over the frame's default. A system-font
+    /// style skips the proportional default but keeps the monospace default.
     pub fn stackOf(self: *TextSystem, style: types.TextStyle) ?*stacks.Stack {
-        const list = style.family orelse return null;
+        const default = if (style.mono) self.mono_family else if (style.system_font) null else self.family;
+        const list = style.family orelse default orelse return null;
         const fk = fontKey(style);
         if (self.stacks.get(fk)) |st| return st;
-        const st = stacks.build(self.gpa, list, style, self.zoom, &self.installed);
+        var st = stacks.build(self.gpa, list, style, self.zoom, &self.installed);
+        if (st == null and style.family != null) if (default) |fallback| {
+            st = stacks.build(self.gpa, fallback, style, self.zoom, &self.installed);
+        };
+        if (st) |stack| {
+            // Entries made later (`Stack.entryRef`) take the cascade then.
+            stack.cascade = self.simulator_cascade;
+            for (stack.entries) |*entry| if (entry.ref) |r| {
+                entry.ref = simulator_emoji.apply(r, self.simulator_cascade);
+            };
+        }
         self.stacks.put(self.gpa, fk, st) catch {};
         return st;
     }
@@ -325,12 +330,12 @@ pub const TextSystem = struct {
         self.syncFonts();
         if (self.layouts.count() >= 4096) {
             freeLayouts(self.gpa, &self.previous);
-            std.mem.swap(std.AutoHashMapUnmanaged(u64, Layout), &self.layouts, &self.previous);
+            std.mem.swap(@TypeOf(self.layouts), &self.layouts, &self.previous);
         }
         self.wraps.beginFrame(self.gpa);
     }
 
-    fn freeLayouts(gpa: std.mem.Allocator, map: *std.AutoHashMapUnmanaged(u64, Layout)) void {
+    fn freeLayouts(gpa: std.mem.Allocator, map: *types.IdMap(Layout)) void {
         var it = map.valueIterator();
         while (it.next()) |l| gpa.free(l.glyphs);
         map.clearRetainingCapacity();
@@ -341,12 +346,13 @@ pub const TextSystem = struct {
         if (self.fonts.get(fk)) |f| return f;
         var ref: cf.CTFontRef = undefined;
         if (self.stackOf(style)) |st| {
-            ref = @ptrCast(cf.CFRetain(st.entries[st.primary].ref));
+            ref = @ptrCast(cf.CFRetain(st.primaryRef()));
         } else {
-            ref = fonts.create(if (style.mono) self.mono_family else if (style.system_font) null else self.family, style.size * self.zoom, types.Weight.of(style.weightValue()), style.italic, style.mono);
+            ref = fonts.create(null, style.size * self.zoom, types.Weight.of(style.weightValue()), style.italic, style.mono);
             if (style.tabular) ref = fonts.tabular(ref);
             if (fontKey(style).rounded) ref = fonts.rounded(ref);
             if (fontKey(style).serif) ref = fonts.serif(ref);
+            ref = simulator_emoji.apply(ref, self.simulator_cascade);
         }
         const zero_char = [1]u16{'0'};
         var zero: [1]u16 = .{0};
@@ -365,19 +371,20 @@ pub const TextSystem = struct {
     }
 
     pub fn key(s: []const u8, style: types.TextStyle, extra: u64) u64 {
+        const has_at = if (style.family) |f| std.mem.indexOfScalar(u8, f, '@') != null else false;
+        const Fixed = extern struct { size: f32, mono_scale: f32, tracking: f32, css_weight: u16, stretch: u16, weight: u8, flags: u8, pad: u16 = 0 };
+        const flags: u8 = @as(u8, @intFromBool(style.mono)) |
+            (@as(u8, @intFromBool(style.italic)) << 1) |
+            (@as(u8, @intFromBool(style.system_font)) << 2) |
+            (@as(u8, @intFromBool(style.tabular)) << 3) |
+            (@as(u8, @intFromBool(style.rounded)) << 4) |
+            (@as(u8, @intFromBool(style.serif)) << 5) |
+            (@as(u8, @intFromBool(style.ligatures)) << 6);
+        const fixed: Fixed = .{ .size = style.size, .mono_scale = style.mono_scale, .tracking = style.tracking, .css_weight = style.css_weight, .stretch = style.stretch, .weight = @backingInt(style.weight), .flags = flags };
         var h = std.hash.Wyhash.init(extra);
         h.update(s);
-        h.update(std.mem.asBytes(&style.size));
-        h.update(std.mem.asBytes(&style.mono_scale));
-        h.update(&.{ @backingInt(style.weight), @intFromBool(style.mono), @intFromBool(style.italic), @intFromBool(style.system_font), @intFromBool(style.tabular), @intFromBool(style.rounded), @intFromBool(style.serif) });
-        h.update(std.mem.asBytes(&style.tracking));
-        const has_at = if (style.family) |f| blk: {
-            h.update(f);
-            break :blk std.mem.indexOfScalar(u8, f, '@') != null;
-        } else false;
-        h.update(std.mem.asBytes(&style.css_weight));
-        h.update(std.mem.asBytes(&style.stretch));
-        h.update(&.{@intFromBool(style.ligatures)});
+        h.update(std.mem.asBytes(&fixed));
+        if (style.family) |f| h.update(f);
         return (h.final() & ~@as(u64, 1)) | @intFromBool(has_at);
     }
 
@@ -395,31 +402,10 @@ pub const TextSystem = struct {
 
     /// The index of `f` among the run fonts, adding it if new.
     pub fn fontId(self: *TextSystem, f: cf.CTFontRef) u16 {
-        const h = CFHash(f);
-        for (self.run_fonts.items, 0..) |known, i| {
-            if (self.run_strokes.items[i] != 0) continue;
-            if (known == f or (CFHash(known) == h and CFEqual(known, f))) return @intCast(i);
-        }
-        self.run_fonts.ensureUnusedCapacity(self.gpa, 1) catch return 0;
-        self.run_strokes.ensureUnusedCapacity(self.gpa, 1) catch return 0;
-        self.run_fonts.appendAssumeCapacity(@ptrCast(cf.CFRetain(f)));
-        self.run_strokes.append(self.gpa, 0) catch {};
-        return @intCast(self.run_fonts.items.len - 1);
+        return self.strokedId(f, 0);
     }
 
-    /// The same with `stroke` points of outline added: glyphs of the same
-    /// font drawn differently, so it has an index of its own.
-    fn strokedId(self: *TextSystem, f: cf.CTFontRef, stroke: f32) u16 {
-        const h = CFHash(f);
-        for (self.run_fonts.items, 0..) |known, i| {
-            if (self.run_strokes.items[i] == stroke and (known == f or (CFHash(known) == h and CFEqual(known, f)))) return @intCast(i);
-        }
-        self.run_fonts.ensureUnusedCapacity(self.gpa, 1) catch return 0;
-        self.run_strokes.ensureUnusedCapacity(self.gpa, 1) catch return 0;
-        self.run_fonts.appendAssumeCapacity(@ptrCast(cf.CFRetain(f)));
-        self.run_strokes.appendAssumeCapacity(stroke);
-        return @intCast(self.run_fonts.items.len - 1);
-    }
+    const strokedId = color_glyph.fontId;
 
     /// `s` shaped on one line.
     pub fn layout(self: *TextSystem, s: []const u8, style: types.TextStyle) Layout {
@@ -506,42 +492,18 @@ pub const TextSystem = struct {
         return .{ .width = w, .glyphs = try glyphs.toOwnedSlice(self.gpa) };
     }
 
-    fn tableOf(self: *TextSystem, style: types.TextStyle) ?*shaper.Table {
-        const fk = fontKey(style);
-        if (self.tables.get(fk)) |t| return t;
-        const fid = self.fontId(self.font(style).ref);
-        const gop = self.font_tables.getOrPut(self.gpa, fid) catch return null;
-        if (!gop.found_existing) {
-            const t = self.gpa.create(shaper.Table) catch {
-                _ = self.font_tables.remove(fid);
-                return null;
-            };
-            t.* = .{ .font = self.run_fonts.items[fid] };
-            gop.value_ptr.* = t;
-        }
-        self.tables.put(self.gpa, fk, gop.value_ptr.*) catch {};
-        return gop.value_ptr.*;
-    }
-
-    /// Printable ASCII through the cached tables, null if it needs CoreText.
-    fn shapeFast(self: *TextSystem, s: []const u8, style: types.TextStyle) !?Layout {
-        const t = self.tableOf(style) orelse return null;
-        var gs: [256]u16 = undefined;
-        var xs: [256]f32 = undefined;
-        var w: f32 = 0;
-        if (!t.layout(self.gpa, s, gs[0..s.len], xs[0..s.len], &w)) return null;
-        const fid = self.fontId(@ptrCast(t.run_font orelse return null));
-        const glyphs = try self.gpa.alloc(Glyph, s.len);
-        for (glyphs, gs[0..s.len], xs[0..s.len], 0..) |*g, id, x, i| g.* = .{ .font = fid, .glyph = id, .x = x, .y = 0, .index = @intCast(i) };
-        return .{ .width = w, .glyphs = glyphs };
-    }
+    const tableOf = ascii.tableOf;
+    const shapeFast = ascii.shapeFast;
 
     /// The atlas sprite of a shaped glyph at `bin` quarters of a pixel,
     /// its strokes thickened `dilation` levels (`atlas.dilationFor`).
     pub fn glyph(self: *TextSystem, g: Glyph, bin: u8, dilation: u8) ?Sprite {
         if (g.font >= self.run_fonts.items.len) return null;
-        return self.atlas.glyph(g.font, self.run_fonts.items[g.font], g.glyph, bin, dilation, self.run_strokes.items[g.font]);
+        const face = self.run_fonts.items[g.font];
+        return self.atlas.glyph(g.font, face.ref, g.glyph, bin, dilation, face.stroke);
     }
+
+    pub const colorGlyph = color_glyph.place;
 
     pub const dilationFor = @import("atlas.zig").dilationFor;
 
@@ -559,17 +521,9 @@ pub const TextSystem = struct {
     }
 
     /// The width of `s` on one line.
-    pub fn width(self: *TextSystem, s: []const u8, style: types.TextStyle) f32 {
-        if (s.len == 0) return 0;
-        const k = key(s, style, 1);
-        if (self.cached(k)) |l| return l.width;
-        const fast = if (self.stackOf(style)) |st| st.fast else true;
-        if (fast and s.len <= 256 and !style.tabular and style.ligatures) if (self.tableOf(style)) |t| {
-            var w: f32 = 0;
-            if (t.width(self.gpa, s, &w)) return if (style.tracking != 0) w + style.tracking * @as(f32, @floatFromInt(s.len)) else w;
-        };
-        return self.layout(s, style).width;
-    }
+    pub const width = ascii.width;
+    /// The kerning a space takes between printable ASCII `a` and `b`, when the fast path knows it.
+    pub const spaceKernAscii = ascii.spaceKernAscii;
 
     /// `s` broken into lines no wider than `max_width`.
     pub fn wrap(self: *TextSystem, s: []const u8, style: types.TextStyle, max_width: f32) []const Line {

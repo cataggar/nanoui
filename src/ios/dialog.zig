@@ -5,7 +5,10 @@
 //! opened in place); saving asks for a name in an alert and answers a path
 //! in the app's Documents, which the app then writes. A dialog waits for
 //! a window still coming or going; one UIKit won't show answers as if
-//! closed: canceled, or a message's last button.
+//! closed: canceled, or a message's last button. Call them from `App.soon`:
+//! inside a GCD main-queue block (`App.onMain`) UIKit never attaches the
+//! document picker, so it would answer canceled. `App.soon` exists only on
+//! macOS and iOS, so cross-platform code calls it behind a comptime branch.
 const std = @import("std");
 const objc = @import("../objc.zig");
 const cf = @import("../ui/cf.zig");
@@ -17,6 +20,19 @@ pub const MessageKind = dialog_types.MessageKind;
 pub const MessageOptions = dialog_types.MessageOptions;
 pub const MessageResult = dialog_types.MessageResult;
 pub const freePaths = dialog_types.freePaths;
+pub const Filter = dialog_types.Filter;
+pub const OpenResult = dialog_types.OpenResult;
+pub const SaveResult = dialog_types.SaveResult;
+pub const PromptOptions = dialog_types.PromptOptions;
+pub const PromptResult = dialog_types.PromptResult;
+pub const OpenCallback = dialog_types.OpenCallback;
+pub const SaveCallback = dialog_types.SaveCallback;
+pub const PromptCallback = dialog_types.PromptCallback;
+pub const MessageSheetResult = dialog_types.MessageSheetResult;
+pub const MessageCallback = dialog_types.MessageCallback;
+pub const ReadDocumentOptions = @import("document_read.zig").Options;
+pub const ReadDocumentResult = @import("document_read.zig").Result;
+pub const readDocumentForWindow = @import("document_read.zig").open;
 
 extern "c" fn CFRunLoopRunInMode(mode: *const anyopaque, seconds: f64, return_after: bool) i32;
 extern "c" const kCFRunLoopDefaultMode: *const anyopaque;
@@ -33,10 +49,9 @@ const Wait = struct {
     /// The picked URLs, retained (pickers).
     urls: ?objc.Object = null,
 
-    /// True once answered; false if the scene went first.
-    fn run(w: *Wait) bool {
-        const scene = scene_gone;
-        while (!w.done and scene == scene_gone) _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+    /// False when the legacy dialog's scene goes away before an answer.
+    fn run(w: *Wait, scene: ?u32) bool {
+        while (!w.done and scenePresent(scene)) _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
         return w.done;
     }
 };
@@ -53,6 +68,38 @@ const Button = struct {
 };
 
 const ButtonBlock = objc.Block(Button, &.{objc.Object});
+
+/// An alert's wait and buttons, which its button blocks point to. On the
+/// heap: an alert abandoned before it attached (`Shown.abandoned`) keeps
+/// them, so pressing a button after a late attach writes into live memory.
+const AlertState = struct {
+    wait: Wait = .{},
+    buttons: [8]Button = undefined,
+
+    fn create() ?*AlertState {
+        const st = std.heap.c_allocator.create(AlertState) catch return null;
+        st.* = .{};
+        return st;
+    }
+
+    /// Frees the state unless the alert was abandoned: its blocks may
+    /// still run.
+    fn finish(st: *AlertState, shown: Shown) void {
+        if (shown != .abandoned) std.heap.c_allocator.destroy(st);
+    }
+};
+
+/// What `present` did with a controller.
+const Shown = enum {
+    /// Answered: the wait is done.
+    answered,
+    /// Not shown, or its scene went: no answer will come.
+    unanswered,
+    /// Presented but never attached within the limit, then withdrawn. UIKit
+    /// may still attach it later, so whatever its callbacks reach must stay
+    /// valid.
+    abandoned,
+};
 
 fn presenter() ?objc.Object {
     const app = App.shared() orelse return null;
@@ -73,25 +120,47 @@ fn addButton(a: objc.Object, title: []const u8, style: objc.NSInteger, b: *Butto
     objc.msg(void, a, "addAction:", .{action});
 }
 
-/// Shows `a` and waits for its answer; false if UIKit wouldn't show it.
-fn present(a: objc.Object, w: *Wait) bool {
-    // UIKit queues a presentation asked for during a transition: let it
-    // end first. Not shown at all rather than queued for after this call,
-    // its answer written into a wait gone by then.
-    var top = presenter() orelse return false;
+fn scenePresent(scene: ?u32) bool {
+    return if (scene) |generation| generation == scene_gone else true;
+}
+
+/// Shows `a` and waits for its answer.
+fn present(a: objc.Object, w: *Wait) Shown {
+    // Let an existing transition end before asking UIKit to present.
+    var top = presenter() orelse return .unanswered;
     const until = cf.CACurrentMediaTime() + 2;
     while (App.moving(top)) {
-        if (cf.CACurrentMediaTime() > until) return false;
+        if (cf.CACurrentMediaTime() > until) return .unanswered;
         _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
-        top = presenter() orelse return false;
+        top = presenter() orelse return .unanswered;
     }
     objc.msg(void, top, "presentViewController:animated:completion:", .{ a, objc.YES, @as(?*anyopaque, null) });
-    // Refused: no answer would ever come.
-    if (objc.msg(?objc.Object, a, "presentingViewController", .{}) == null) return false;
-    const answered = w.run();
+    // A remote view controller such as the document picker attaches after
+    // this call returns (about 1-2 s in the iOS 26 simulator). Inside a GCD
+    // main-queue block it never does, so open dialogs from `App.soon`.
+    // Refused only if nothing attaches: no answer would ever come.
+    const scene = scene_gone;
+    const attach_by = cf.CACurrentMediaTime() + 10;
+    while (!w.done and scenePresent(scene) and objc.msg(?objc.Object, a, "presentingViewController", .{}) == null) {
+        if (cf.CACurrentMediaTime() > attach_by) {
+            // Withdraw the pending presentation so it doesn't appear later
+            // with nobody waiting. Should UIKit attach it anyway, its
+            // callbacks must not reach this caller's stack: the caller
+            // keeps their targets alive (`AlertState`, the picker delegate
+            // cleared).
+            // Only if `top` holds it: with nothing presented, UIKit would
+            // dismiss `top` itself.
+            if (objc.msg(?objc.Object, top, "presentedViewController", .{}) == a)
+                objc.msg(void, top, "dismissViewControllerAnimated:completion:", .{ objc.NO, @as(?*anyopaque, null) });
+            return .abandoned;
+        }
+        _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+    }
+    if (!scenePresent(scene) and !w.done) return .unanswered;
+    const answered = w.run(scene);
     // Windows shown or closed meanwhile waited for it (`App.arrange`).
     if (App.shared()) |app| app.scheduleArrange();
-    return answered;
+    return if (answered) .answered else .unanswered;
 }
 
 /// A message with buttons; the answer is the button pressed. An alert has
@@ -99,20 +168,21 @@ fn present(a: objc.Object, w: *Wait) bool {
 pub fn message(opts: MessageOptions) MessageResult {
     const pool = objc.Pool.push();
     defer pool.pop();
-    var w: Wait = .{};
-    const a = alert(opts.title, opts.detail);
     const labels: []const []const u8 = if (opts.buttons.len > 0) opts.buttons else &.{"OK"};
-    var buttons: [8]Button = undefined;
-    const n = @min(labels.len, buttons.len);
+    const st = AlertState.create() orelse return .{ .button = @min(labels.len, 8) - 1 };
+    const a = alert(opts.title, opts.detail);
+    const n = @min(labels.len, st.buttons.len);
     for (labels[0..n], 0..) |label, i| {
-        buttons[i] = .{ .wait = &w, .index = i };
+        st.buttons[i] = .{ .wait = &st.wait, .index = i };
         // A critical message's first button is the destructive one.
         const style: objc.NSInteger = if (i == 0 and opts.kind == .critical) 2 else 0;
-        addButton(a, label, style, &buttons[i]);
+        addButton(a, label, style, &st.buttons[i]);
     }
+    const shown = present(a, &st.wait);
+    defer st.finish(shown);
     // Not shown: as a dialog closed without a choice (Linux's answer).
-    if (!present(a, &w)) return .{ .button = n - 1 };
-    return .{ .button = w.button };
+    if (shown != .answered) return .{ .button = n - 1 };
+    return .{ .button = st.wait.button };
 }
 
 /// The paths the user chose, or null if they canceled. Free with
@@ -120,14 +190,7 @@ pub fn message(opts: MessageOptions) MessageResult {
 pub fn open(gpa: std.mem.Allocator, opts: OpenOptions) !?[][]u8 {
     const pool = objc.Pool.push();
     defer pool.pop();
-    const types = objc.msg(objc.Object, objc.class("NSMutableArray"), "array", .{});
-    const ut = objc.class("UTType");
-    if (opts.directories) {
-        objc.msg(void, types, "addObject:", .{objc.msg(objc.Object, ut, "typeWithIdentifier:", .{objc.nsString("public.folder")})});
-    } else if (opts.extensions.len > 0) {
-        for (opts.extensions) |ext| if (objc.msg(?objc.Object, ut, "typeWithFilenameExtension:", .{objc.nsString(ext)})) |t| objc.msg(void, types, "addObject:", .{t});
-    }
-    if (objc.msg(objc.NSUInteger, types, "count", .{}) == 0) objc.msg(void, types, "addObject:", .{objc.msg(objc.Object, ut, "typeWithIdentifier:", .{objc.nsString("public.item")})});
+    const types = documentTypes(opts.extensions, if (opts.directories) "public.folder" else null, "public.item");
     // Files are copied into the sandbox, readable as plain paths; a folder
     // can only be opened in place.
     const copy = !opts.directories;
@@ -135,6 +198,35 @@ pub fn open(gpa: std.mem.Allocator, opts: OpenOptions) !?[][]u8 {
     defer objc.release(picker);
     objc.msg(void, picker, "setAllowsMultipleSelection:", .{opts.multiple});
     if (opts.directory.len > 0) objc.msg(void, picker, "setDirectoryURL:", .{objc.msg(objc.Object, objc.class("NSURL"), "fileURLWithPath:", .{objc.nsString(opts.directory)})});
+    const urls = (chooseDocument(picker) catch return null) orelse return null;
+    defer objc.release(urls);
+    const out = try copyPaths(gpa, urls);
+    if (!copy) {
+        // Preserve the existing lifetime of returned folder paths. Do not
+        // acquire any scope until the entire answer can be returned.
+        for (0..out.len) |i| {
+            const url = objc.msg(objc.Object, urls, "objectAtIndex:", .{i});
+            _ = objc.msg(objc.BOOL, url, "startAccessingSecurityScopedResource", .{});
+        }
+    }
+    return out;
+}
+
+pub fn documentTypes(extensions: []const []const u8, directory: ?[]const u8, fallback: []const u8) objc.Object {
+    const types = objc.msg(objc.Object, objc.class("NSMutableArray"), "array", .{});
+    const ut = objc.class("UTType");
+    if (directory) |identifier| {
+        objc.msg(void, types, "addObject:", .{objc.msg(objc.Object, ut, "typeWithIdentifier:", .{objc.nsString(identifier)})});
+    } else for (extensions) |ext| {
+        if (objc.msg(?objc.Object, ut, "typeWithFilenameExtension:", .{objc.nsString(ext)})) |t|
+            objc.msg(void, types, "addObject:", .{t});
+    }
+    if (objc.msg(objc.NSUInteger, types, "count", .{}) == 0)
+        objc.msg(void, types, "addObject:", .{objc.msg(objc.Object, ut, "typeWithIdentifier:", .{objc.nsString(fallback)})});
+    return types;
+}
+
+fn chooseDocument(picker: objc.Object) !?objc.Object {
     const cls = objc.defineClass(.{
         .name = "NanoUIDocumentPickerDelegate",
         .protocols = &.{"UIDocumentPickerDelegate"},
@@ -149,23 +241,48 @@ pub fn open(gpa: std.mem.Allocator, opts: OpenOptions) !?[][]u8 {
     defer objc.release(delegate);
     objc.setZig(delegate, &w);
     objc.msg(void, picker, "setDelegate:", .{delegate});
-    const answered = present(picker, &w);
+    const shown = present(picker, &w);
+    // Its callbacks find no wait from now on, even if it attaches late.
     objc.setZig(delegate, null);
-    if (!answered) return null;
-    const urls = w.urls orelse return null;
-    defer objc.release(urls);
+    if (shown != .answered) {
+        if (w.urls) |urls| objc.release(urls);
+        return error.DocumentPickerUnavailable;
+    }
+    return w.urls;
+}
+
+fn copyPaths(gpa: std.mem.Allocator, urls: objc.Object) ![][]u8 {
     const n = objc.msg(objc.NSUInteger, urls, "count", .{});
     const out = try gpa.alloc([]u8, n);
+    errdefer gpa.free(out);
     var filled: usize = 0;
-    errdefer freePaths(gpa, out[0..filled]);
-    for (0..n) |i| {
+    errdefer for (out[0..filled]) |path| gpa.free(path);
+    for (out, 0..) |*path, i| {
         const url = objc.msg(objc.Object, urls, "objectAtIndex:", .{i});
-        // Opened in place: readable while the app runs.
-        if (!copy) _ = objc.msg(objc.BOOL, url, "startAccessingSecurityScopedResource", .{});
-        out[i] = try gpa.dupe(u8, objc.fromNSString(objc.msg(?objc.Object, url, "path", .{})));
+        path.* = try gpa.dupe(u8, objc.fromNSString(objc.msg(?objc.Object, url, "path", .{})));
         filled += 1;
     }
     return out;
+}
+
+test "iOS picker frees partially copied path lists on allocation failure" {
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    const urls = objc.msg(objc.Object, objc.class("NSMutableArray"), "array", .{});
+    for ([_][]const u8{ "/tmp/first", "/tmp/second" }) |path| {
+        const url = objc.msg(objc.Object, objc.class("NSURL"), "fileURLWithPath:", .{objc.nsString(path)});
+        objc.msg(void, urls, "addObject:", .{url});
+    }
+    const Check = struct {
+        fn run(gpa: std.mem.Allocator, list: objc.Object) !void {
+            const paths = try copyPaths(gpa, list);
+            defer freePaths(gpa, paths);
+            try std.testing.expectEqual(@as(usize, 2), paths.len);
+            try std.testing.expectEqualStrings("/tmp/first", paths[0]);
+            try std.testing.expectEqualStrings("/tmp/second", paths[1]);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{urls});
 }
 
 fn picked(obj: objc.Object, _: objc.SEL, _: objc.Object, urls: objc.Object) callconv(.c) void {
@@ -184,16 +301,20 @@ fn pickCanceled(obj: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) void
 pub fn save(gpa: std.mem.Allocator, opts: SaveOptions) !?[]u8 {
     const pool = objc.Pool.push();
     defer pool.pop();
-    var w: Wait = .{};
+    const st = AlertState.create() orelse return null;
     const a = alert(if (opts.title.len > 0) opts.title else "Save", opts.message);
     objc.msg(void, a, "addTextFieldWithConfigurationHandler:", .{@as(?*anyopaque, null)});
     const fields = objc.msg(objc.Object, a, "textFields", .{});
     const field = objc.msg(objc.Object, fields, "firstObject", .{});
     objc.msg(void, field, "setText:", .{objc.nsString(opts.name)});
-    var buttons: [2]Button = .{ .{ .wait = &w, .index = 0 }, .{ .wait = &w, .index = 1 } };
-    addButton(a, "Cancel", 1, &buttons[0]);
-    addButton(a, if (opts.button.len > 0) opts.button else "Save", 0, &buttons[1]);
-    if (!present(a, &w) or w.button != 1) return null;
+    st.buttons[0] = .{ .wait = &st.wait, .index = 0 };
+    st.buttons[1] = .{ .wait = &st.wait, .index = 1 };
+    addButton(a, "Cancel", 1, &st.buttons[0]);
+    addButton(a, if (opts.button.len > 0) opts.button else "Save", 0, &st.buttons[1]);
+    const shown = present(a, &st.wait);
+    const pressed = st.wait.button;
+    st.finish(shown);
+    if (shown != .answered or pressed != 1) return null;
     const name = std.mem.trim(u8, objc.fromNSString(objc.msg(?objc.Object, field, "text", .{})), " ");
     if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null) return null;
     const dir = if (opts.directory.len > 0) try gpa.dupe(u8, opts.directory) else try @import("desktop.zig").path(gpa, .documents, "");

@@ -197,7 +197,7 @@ fn runScene(io: std.Io, gpa: std.mem.Allocator, cfg: Config, scene: Scene) !Scen
         const t0 = nowMs(io);
         t.frame();
         const t1 = nowMs(io);
-        if (cfg.raster) cv.draw(gpa, .{ .instances = t.instances.items, .text = &t.text, .clear = t.theme.background, .size = t.size, .scale = t.scale, .textures = t.ctx.textures.items });
+        if (cfg.raster) cv.draw(gpa, .{ .instances = t.instances.items, .text = t.text, .clear = t.theme.background, .size = t.size, .scale = t.scale, .textures = t.ctx.textures.items });
         const t2 = nowMs(io);
         if (i >= cfg.warmup) {
             const k = i - cfg.warmup;

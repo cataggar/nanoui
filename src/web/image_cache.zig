@@ -152,6 +152,9 @@ pub const ImageCache = struct {
         self.syncGeneration();
         if (self.useMock()) self.mock.waker = c.waker;
         if (url.len == 0) return .failed;
+        // Canvas 2D has no texture to upload to: the placeholder shows, and
+        // nothing is fetched. A renderer that comes back changes the generation.
+        if (!self.useMock() and self.device_generation == 0) return .failed;
 
         const token = c.frame +% 1;
         self.active_pin_token = token;

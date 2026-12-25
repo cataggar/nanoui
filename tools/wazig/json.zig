@@ -99,9 +99,9 @@ pub fn writeCompileStep(arena: Allocator, w: *Io.Writer, step_name: []const u8, 
     if (cs.kind == .@"test") try zig_args.append(arena, "--test-no-exec");
     if (cs.kind == .lib) if (cs.linkage) |lm| try zig_args.append(arena, if (lm == .dynamic) "-dynamic" else "-static");
 
-    const is_wazigl = mem.endsWith(u8, zig_exe, "wazigl") or mem.endsWith(u8, zig_exe, "wazigl.wasm");
-    const is_wazig = !is_wazigl and mem.indexOf(u8, zig_exe, "wazig") != null;
-    const use_llvm = if (is_wazig) false else if (cs.use_llvm) |u| u else true;
+    // `WAZIG_LLVM=1` names it `wazig-llvm` (`build.py`).
+    const own_backend = !mem.endsWith(u8, zig_exe, "wazig-llvm") and mem.indexOf(u8, zig_exe, "wazig") != null;
+    const use_llvm = if (own_backend) false else if (cs.use_llvm) |u| u else true;
     try zig_args.appendSlice(arena, &.{ if (use_llvm) "-fllvm" else "-fno-llvm", try std.fmt.allocPrint(arena, "-femit-bin={s}", .{out_path}), "--name", cs.name });
     if (cs.test_runner) |tr| try zig_args.appendSlice(arena, &.{ "--test-runner", try resolveLazyPath(arena, tr.path, generated_paths) });
     for (cs.filters) |f| try zig_args.appendSlice(arena, &.{ "--test-filter", f });

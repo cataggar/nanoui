@@ -52,15 +52,27 @@ pub const Cpu = struct {
     pub const Pixels = gpu.Pixels;
 
     pub fn draw(out: contract.FrameOutput, target: gpu.Pixels) void {
+        const was = raster.time;
+        raster.time = @floatCast(out.time);
+        defer raster.time = was;
         raster.draw(target, out.instances, maskOf(out), picturesOf(out), out.scale, out.clear_color);
     }
 
     pub fn drawRegion(out: contract.FrameOutput, target: gpu.Pixels, region: [4]usize) void {
+        const was = raster.time;
+        raster.time = @floatCast(out.time);
+        defer raster.time = was;
         raster.drawRegion(target, out.instances, maskOf(out), picturesOf(out), out.scale, out.clear_color, region);
     }
 
     pub fn damage(width: usize, height: usize, prev: []const gpu.Instance, next: []const gpu.Instance, scale: f32) ?[4]usize {
         return raster.damage(width, height, prev, next, scale);
+    }
+
+    /// `damage` with each frame's `FrameOutput.time`: a spinning or pulsing
+    /// instance the same in both moved with the clock.
+    pub fn damageAt(width: usize, height: usize, prev: []const gpu.Instance, next: []const gpu.Instance, scale: f32, prev_time: f64, next_time: f64) ?[4]usize {
+        return raster.damageAt(width, height, prev, next, scale, @floatCast(prev_time), @floatCast(next_time));
     }
 
     pub fn freeLayers() void {

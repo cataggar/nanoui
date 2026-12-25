@@ -24,11 +24,19 @@ pub const Node = struct {
     style: types.Style,
     content: Content = .none,
     interactive: bool = false,
+    /// Takes text input (`InteractOptions.text`): over a text page that
+    /// scrolls itself, a finger scrolls it and holds to select.
+    text_input: bool = false,
+    swipe_input: bool = false,
+    /// A pen draws on it (`ui.penDraws`): a pen pressed on it never scrolls.
+    pen_input: bool = false,
     /// Holds wrapping text: may shrink below its measured width in a row.
     flexible: bool = false,
     /// Built using the preceding size; a size change needs another frame.
     layout_dependent: bool = false,
+    paint_escape: bool = false,
     measured: types.Size = .{},
+    fit_w: f32 = -1,
     rect: types.Rect = .{},
 };
 
@@ -69,11 +77,13 @@ pub const Interaction = struct {
     /// it is.
     secondary_clicked: bool = false,
     focused: bool,
+    /// Draw a focus indicator for keyboard or assistive input.
+    focus_visible: bool = false,
     /// VoiceOver incremented (+1) or decremented (−1) it in this event
     /// (`Context.adjustable`): a splitter, a slider.
     a11y_step: i8 = 0,
 };
-pub const Hit = struct { id: u64, index: u32, rect: types.Rect, scroll: bool, scroll_x: bool = false, wheel: bool = false, occlude: bool = false };
+pub const Hit = struct { id: u64, index: u32, rect: types.Rect, scroll: bool, scroll_x: bool = false, wheel: bool = false, occlude: bool = false, text: bool = false, swipe: bool = false };
 pub const Cursor = enum { arrow, hand, text, resize_left_right, resize_up_down, open_hand, closed_hand, not_allowed, crosshair, custom };
 pub const A11yRole = @import("access.zig").Role;
 pub const A11yItem = @import("access.zig").Item;
@@ -89,6 +99,24 @@ pub const FrameStats = struct {
     instances: usize = 0,
     /// The scene was the last frame's, shifted: nothing was built or painted.
     retained: bool = false,
+};
+
+/// What frames have done since the context began, counted rather than timed,
+/// so a test can hold the frame path to a budget without a clock's noise: a
+/// scroll the last scene could shift builds, lays out and paints nothing.
+pub const WorkCounts = struct {
+    /// Builds of the view by a frame, every pass counted.
+    builds: u64 = 0,
+    /// Layouts of the whole tree (measure and arrange).
+    layouts: u64 = 0,
+    /// Paints of the tree into instances (twice when an atlas was reset).
+    paints: u64 = 0,
+    /// Hit indexes replaced by the boxes a paint found (`commitHits`).
+    hit_rebuilds: u64 = 0,
+    /// Scenes copied for a later scroll to shift (`retain.store`).
+    scenes_stored: u64 = 0,
+    /// Frames that shifted the last scene instead of drawing a new one.
+    retained: u64 = 0,
 };
 const Anim = struct { value: f32, frame: u64 };
 /// A widget's own state (`Context.state`): a few bytes, kept while it's drawn.
@@ -135,14 +163,21 @@ pub const Context = struct {
     nodes: std.ArrayList(Node) = .empty,
     stack: std.ArrayList(u32) = .empty,
 
+    /// Skip the default root fill. An unset root background otherwise uses
+    /// the view's final theme. Set this for a transparent view, or for one
+    /// showing a material with the tint's alpha at 0.
     transparent_root: bool = false,
+    /// How opaque the root background is over a backdrop: 0 lets the
+    /// system's material through everywhere, 1 draws the theme's own
+    /// background as without one (`BackdropTint.opacity`).
+    root_alpha: f32 = 0,
     stage_rects: [max_stage_holes]types.Rect = @splat(.{}),
     stage_nodes: [max_stage_holes]u32 = @splat(none),
     stage_count: usize = 0,
     a11y_items: std.ArrayList(A11yItem) = .empty,
     // Kept across frames.
-    rects: std.AutoHashMapUnmanaged(u64, types.Rect) = .empty,
-    prev_rects: std.AutoHashMapUnmanaged(u64, types.Rect) = .empty,
+    rects: types.IdMap(types.Rect) = .empty,
+    prev_rects: types.IdMap(types.Rect) = .empty,
     hits: std.ArrayList(Hit) = .empty,
     next_hits: std.ArrayList(Hit) = .empty,
     anims: std.AutoHashMapUnmanaged(u64, Anim) = .empty,
@@ -150,10 +185,12 @@ pub const Context = struct {
     memory: std.AutoHashMapUnmanaged(u64, Memory) = .empty,
     /// What `ui.motion` remembers of each animated box.
     motion_store: @import("motion/store.zig").Store = .{},
-    /// The system asks for reduced motion: `ui.motion` moves at once.
+    /// The system asks for reduced motion: `ui.motion` and `animate` move at once.
     reduced_motion: bool = false,
     /// Dynamic Type, contrast, announcements (`access.zig`).
     access: @import("access.zig").Access = .{},
+    spell_check: @import("text_spell.zig").Checker = .{},
+    spellings: @import("text_spell.zig").Cache = .{},
     /// Boxes of a higher layer met while painting, drawn after the page;
     /// and the one being drawn so.
     layers: std.ArrayList(u32) = .empty,
@@ -211,6 +248,9 @@ pub const Context = struct {
     select_granularity: @import("textedit.zig").Granularity = .char,
     select_origin: [2]usize = .{ 0, 0 },
     undo_op: @import("textedit.zig").UndoOp = .none,
+    /// The view's own Undo and Redo: offered this frame, and in the last
+    /// finished one (`offerUndo`).
+    undo_offers: @import("undo_offer.zig").State = .{},
     paste_op: bool = false,
     building: bool = false,
     right_press: bool = false,
@@ -226,8 +266,8 @@ pub const Context = struct {
     waker: ?Waker = null,
     /// The focused box was a text field in the last frame (Tab is its).
     focus_is_text: bool = false,
-    /// Drawn round a focused box that isn't a text field (`interact`'s
-    /// `focusable`): a border of this color and width (null: none).
+    /// Drawn round a non-text box when its interaction has visible focus.
+    /// Null leaves focus indication to the view.
     focus_ring: ?FocusRing = null,
     /// The key of the next box, for ids that survive reordering.
     next_key: ?[]const u8 = null,
@@ -240,6 +280,7 @@ pub const Context = struct {
     hot_path: std.ArrayList(u64) = .empty,
     active: u64 = 0,
     focus: u64 = 0,
+    focus_indicated: bool = false,
     /// `focusNext` asked the field it focuses to select all.
     focus_select_all: bool = false,
     /// The hot box's index in the last tree (`none` when nothing is hot).
@@ -252,6 +293,9 @@ pub const Context = struct {
     /// a toolbar there makes it the toolbar's height. On macOS, the traffic
     /// lights center vertically in it unless `traffic_lights` says otherwise.
     title_bar_height: f32 = 28,
+    /// Room occupied by the window buttons on GTK and Windows:
+    /// widths at left and right, height at top, in points.
+    title_bar_insets: types.Edges = .{},
     /// Optional explicit macOS traffic-light center `(x, y)` for this frame,
     /// overriding automatic centering in `title_bar_height`. Cleared each frame.
     traffic_lights: ?types.Point = null,
@@ -274,6 +318,7 @@ pub const Context = struct {
     /// Set while an animated value has not reached its target.
     animating: bool = false,
     stats: FrameStats = .{},
+    work: WorkCounts = .{},
     /// Set when the pointer is over something clickable.
     cursor_hand: bool = false,
     /// Whether what `interact` makes clickable shows the pointing hand. An
@@ -289,20 +334,23 @@ pub const Context = struct {
     custom_cursor: ?*anyopaque = null,
     /// Springs and tweens (`motion.zig`), kept across frames.
     motion: @import("motion.zig").State = .{},
-    /// The system's Reduce Motion: springs and tweens are their target.
+    /// The system's Reduce Motion: springs, tweens and `animate` are their target.
     reduce_motion: bool = false,
     /// Horizontal offsets of `scroll_x` boxes, by id.
     scroll_x: std.AutoHashMapUnmanaged(u64, f32) = .empty,
     truncates: std.AutoHashMapUnmanaged(u64, text.Cut) = .empty,
     text_warmed: bool = false,
-    time_driven: enum { none, slow, fast } = .none,
+    /// Spin or pulse in this frame: it moves with the clock (`next_frame.zig`).
+    time_driven: @import("next_frame.zig").TimeDriven = .none,
     painting_group: bool = false,
+    wake_trace: ?*@import("wake_trace.zig").Trace = null,
 
     pub fn init(gpa: std.mem.Allocator, ts: *text.TextSystem) Context {
-        return .{ .gpa = gpa, .arena = .init(gpa), .text = ts };
+        return .{ .gpa = gpa, .arena = .init(gpa), .text = ts, .wake_trace = @import("wake_trace.zig").Trace.fromEnvironment(gpa) };
     }
 
     pub fn deinit(c: *Context) void {
+        if (c.wake_trace) |trace| c.gpa.destroy(trace);
         c.input.pending_key_ups.deinit(c.gpa);
         c.arena.deinit();
         c.textures.deinit(c.gpa);
@@ -324,6 +372,8 @@ pub const Context = struct {
         c.scrollbars.deinit(c.gpa);
         c.focusable_ids.deinit(c.gpa);
         c.last_focusable_ids.deinit(c.gpa);
+        var edits = c.edits.valueIterator();
+        while (edits.next()) |edit| edit.undo.deinit(c.gpa);
         c.edits.deinit(c.gpa);
         c.scroll_max.deinit(c.gpa);
         c.scroll_follow.deinit(c.gpa);
@@ -373,92 +423,25 @@ pub const Context = struct {
         return std.fmt.allocPrint(c.alloc(), fmt, args) catch "…";
     }
     /// Starts building a frame: the root fills the window.
-    pub fn begin(c: *Context) void {
-        c.noteModality();
-        c.tooltip = .{};
-        c.overlay.beginPass();
-        c.input.beginKeys();
-        if (c.frame == 0 and c.nodes.capacity == 0) hooks.warmMaps(c);
-        // Tab moves the focus on, unless a text field has it (it takes Tab).
-        if (c.input.key == .tab and (c.focus == 0 or !c.focus_is_text) and c.last_focusable_ids.items.len > 0) {
-            hooks.focusCycle(c, c.input.shift);
-            c.input.key = null;
-        }
-        scroll_mod.updateScrollbarDrag(c);
-        _ = c.arena.reset(.retain_capacity);
-        c.textures.clearRetainingCapacity();
-        c.gradients.clearRetainingCapacity();
-        c.nodes.clearRetainingCapacity();
-        c.stack.clearRetainingCapacity();
-        c.next_hits.clearRetainingCapacity();
-        c.a11y_items.clearRetainingCapacity();
-        c.focusable_ids.clearRetainingCapacity();
-        c.stage_count = 0;
-        c.cursor_hand = false;
-        c.cursor_text = false;
-        c.cursor = null;
-        c.traffic_lights = null;
-        c.focused_text = null;
-        c.focused_multiline = false;
-        c.focused_password = false;
-        c.wants_wheel = false;
-        c.wants_moves = false;
-        c.retain.virtual_list = false;
-        c.scroll_cap.clearRetainingCapacity();
-        c.helps.clearRetainingCapacity();
-        c.drop_targets.clearRetainingCapacity();
-        c.building = true;
-        c.nodes.append(c.gpa, .{
-            .id = 0x9e3779b97f4a7c15,
-            .style = .{ .width = .{ .px = c.size.w }, .height = .{ .px = c.size.h }, .background = if (c.transparent_root) null else c.theme.background },
-        }) catch @panic("OOM");
-        c.stack.append(c.gpa, 0) catch @panic("OOM");
-    }
-
+    pub const begin = hooks.begin;
     /// A frame whose interactions changed state is built again, the input's
     /// edges spent. `close_request` is not an edge: a one-shot ask survives.
-    pub fn rebuild(c: *Context) void {
-        c.input.clearEdges();
-        c.undo_op = .none;
-        c.paste_op = false;
-        c.changed = false;
-        c.begin();
-    }
-    pub fn finish(c: *Context) void {
-        c.building = false;
-        if (c.focus != 0 and std.mem.indexOfScalar(u64, c.focusable_ids.items, c.focus) == null) c.focus = 0;
-        c.focus_is_text = c.focus != 0 and c.focused_text != null;
-        std.mem.swap(std.ArrayList(u64), &c.last_focusable_ids, &c.focusable_ids);
-        if (c.right_press) {
-            c.input.down = false;
-            c.right_press = false;
-        }
-        c.input.clearEdges();
-        c.undo_op = .none;
-        c.paste_op = false;
-        c.changed = false;
-        if (!c.input.down) c.active = 0;
-        c.focus_select_all = false;
-        c.frame += 1;
-        // Forget animations of widgets gone for a while.
-        if (c.frame % 120 == 0) hooks.forgetStale(c);
-        c.motion.prune(c.frame);
-        if (@hasField(@TypeOf(c.text.images), "wants_frame") and c.text.images.wants_frame) c.animationFrame();
-    }
+    pub const rebuild = hooks.rebuild;
+    pub const finish = hooks.finish;
 
     pub fn childId(c: *Context, key: ?[]const u8) u64 {
         const parent = &c.nodes.items[c.stack.items[c.stack.items.len - 1]];
-        var h = std.hash.Wyhash.init(parent.id);
         const k = key orelse c.next_key;
         c.next_key = null;
         if (k) |v| {
-            h.update(v);
-        } else if (c.next_key_int) |n| {
-            h.update("#");
-            h.update(std.mem.asBytes(&n));
-        } else h.update(std.mem.asBytes(&parent.child_count));
-        c.next_key_int = null;
-        return h.final();
+            c.next_key_int = null;
+            return std.hash.Wyhash.hash(parent.id, v);
+        }
+        if (c.next_key_int) |n| {
+            c.next_key_int = null;
+            return types.mixId(parent.id ^ 0x517cc1b727220a95, n);
+        }
+        return types.mixId(parent.id, parent.child_count);
     }
 
     pub const default_style: types.Style = .{};
@@ -469,11 +452,11 @@ pub const Context = struct {
         extern fn nanoui_rt_ctx_leaf(c: *Context, s: *const types.Style, ct: *const Content, kp: ?[*]const u8, kl: usize) callconv(.c) u32;
     };
 
-    fn add(c: *Context, id: u64, style: *const types.Style, content: *const Content) u32 {
+    fn addNode(c: *Context, id: u64, style: *const types.Style, content: *const Content) u32 {
         const parent_index = c.stack.items[c.stack.items.len - 1];
         const index: u32 = @intCast(c.nodes.items.len);
-        const slot = c.nodes.addOne(c.gpa) catch @panic("OOM");
-        slot.* = .{ .id = id, .parent = parent_index, .style = style.*, .content = content.* };
+        const n = c.nodes.addOne(c.gpa) catch @panic("OOM");
+        n.* = .{ .id = id, .parent = parent_index, .style = style.*, .content = content.* };
         const parent = &c.nodes.items[parent_index];
         if (parent.last_child == none) parent.first_child = index else c.nodes.items[parent.last_child].next = index;
         parent.last_child = index;
@@ -489,13 +472,13 @@ pub const Context = struct {
     pub fn openPtr(c: *Context, style: *const types.Style, key: ?[]const u8) u32 {
         if (@import("../rt.zig").enabled)
             return RtExt.nanoui_rt_ctx_open(c, style, if (key) |k| k.ptr else null, if (key) |k| k.len else 0);
-        const index = c.add(c.childId(key), style, &empty_content);
+        const index = c.addNode(c.childId(key), style, &empty_content);
         c.stack.append(c.gpa, index) catch @panic("OOM");
         return index;
     }
 
     pub fn openImpl(c: *Context, style: types.Style, key: ?[]const u8) u32 {
-        const index = c.add(c.childId(key), &style, &empty_content);
+        const index = c.addNode(c.childId(key), &style, &empty_content);
         c.stack.append(c.gpa, index) catch @panic("OOM");
         return index;
     }
@@ -518,11 +501,11 @@ pub const Context = struct {
     pub fn leafPtr(c: *Context, style: *const types.Style, content: *const Content, key: ?[]const u8) u32 {
         if (@import("../rt.zig").enabled)
             return RtExt.nanoui_rt_ctx_leaf(c, style, content, if (key) |k| k.ptr else null, if (key) |k| k.len else 0);
-        return c.add(c.childId(key), style, content);
+        return c.addNode(c.childId(key), style, content);
     }
 
     pub fn leafImpl(c: *Context, style: types.Style, content: Content, key: ?[]const u8) u32 {
-        return c.add(c.childId(key), &style, &content);
+        return c.addNode(c.childId(key), &style, &content);
     }
 
     pub fn node(c: *Context, index: u32) *Node {
@@ -538,6 +521,9 @@ pub const Context = struct {
     const scroll_mod = @import("scroll.zig");
     pub const focusNext = hooks.focusNext;
     pub const focusCycle = hooks.focusCycle;
+    pub const focusedId = hooks.focusedId;
+    pub const focusId = hooks.focusId;
+    pub const wasFocusable = hooks.wasFocusable;
     pub const startDrag = hooks.startDrag;
     pub const help = hooks.help;
     pub const hotHelp = hooks.hotHelp;
@@ -550,17 +536,26 @@ pub const Context = struct {
     pub const adjustable = hooks.adjustable;
     pub const a11yStep = hooks.a11yStep;
     pub const a11yPress = hooks.a11yPress;
+    pub const a11yRevealText = hooks.a11yRevealText;
     pub const shortcut = hooks.shortcut;
+    /// The Edit menu's Undo and Redo for the view's own steps (`undo_offer.zig`).
+    pub const offerUndo = @import("undo_offer.zig").offerUndo;
+    pub const undoItem = @import("undo_offer.zig").undoItem;
     pub const state = hooks.state;
     pub const animate = hooks.animate;
+    /// Asks for another frame as soon as the display can show it: for views
+    /// that animate from `time` every frame.
     pub const animationFrame = hooks.animationFrame;
+    /// Kept for apps that call it: the same as `animationFrame`.
     pub const clipShift = hooks.clipShift;
+    /// From any thread: a frame is wanted at the display's next refresh.
     pub const requestFrameFromAnyThread = hooks.requestFrameFromAnyThread;
+    /// Asks for another frame within `seconds`.
+    pub const frameIn = hooks.frameIn;
+
     pub const pointerOverText = hit_mod.pointerOverText;
     pub const capScroll = scroll_mod.capScroll;
     pub const scrollMoved = scroll_mod.scrollMoved;
-    pub const frameIn = hooks.frameIn;
-
     pub const addHit = hooks.addHit;
     const hit_mod = @import("context_hits.zig");
     pub const commitHits = hit_mod.commitHits;

@@ -40,6 +40,7 @@ pub const image_alpha_only: u32 = 7;
 
 pub extern "c" const kCFTypeDictionaryKeyCallBacks: opaque {};
 pub extern "c" const kCFTypeDictionaryValueCallBacks: opaque {};
+pub extern "c" const kCFAllocatorNull: CFTypeRef;
 pub extern "c" const kCFBooleanTrue: CFTypeRef;
 pub extern "c" const kCTFontAttributeName: CFStringRef;
 pub extern "c" const kCTForegroundColorFromContextAttributeName: CFStringRef;
@@ -47,6 +48,7 @@ pub extern "c" const kCTForegroundColorFromContextAttributeName: CFStringRef;
 pub extern "c" fn CFRelease(ref: *anyopaque) void;
 pub extern "c" fn CFRetain(ref: *anyopaque) *anyopaque;
 pub extern "c" fn CFStringCreateWithBytes(alloc: ?*anyopaque, bytes: [*]const u8, len: CFIndex, encoding: u32, external: bool) ?CFStringRef;
+pub extern "c" fn CFStringCreateWithCharactersNoCopy(alloc: ?*anyopaque, chars: [*]const u16, num_chars: CFIndex, dealloc: CFTypeRef) ?CFStringRef;
 pub extern "c" fn CFStringGetLength(s: CFStringRef) CFIndex;
 pub extern "c" fn CFStringGetCString(s: CFStringRef, buf: [*]u8, buf_size: CFIndex, encoding: u32) bool;
 pub extern "c" fn CFDictionaryCreate(alloc: ?*anyopaque, keys: [*]const ?*const anyopaque, values: [*]const ?*const anyopaque, n: CFIndex, key_cb: *const anyopaque, value_cb: *const anyopaque) ?CFDictionaryRef;

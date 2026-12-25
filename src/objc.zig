@@ -42,6 +42,7 @@ extern "c" fn class_addMethod(cls: Class, name: SEL, imp: *const anyopaque, type
 extern "c" fn class_addProtocol(cls: Class, protocol: Protocol) BOOL;
 extern "c" fn class_addIvar(cls: Class, name: [*:0]const u8, size: usize, alignment: u8, types: [*:0]const u8) BOOL;
 extern "c" fn class_getInstanceVariable(cls: Class, name: [*:0]const u8) ?Ivar;
+extern "c" fn class_getProperty(cls: Class, name: [*:0]const u8) ?*anyopaque;
 extern "c" fn ivar_getOffset(v: Ivar) isize;
 extern "c" fn object_getClass(obj: Object) Class;
 extern "c" fn objc_autoreleasePoolPush() ?*anyopaque;
@@ -49,6 +50,14 @@ extern "c" fn objc_autoreleasePoolPop(pool: ?*anyopaque) void;
 
 pub fn class(comptime name: [:0]const u8) Class {
     return objc_getClass(name) orelse std.debug.panic("objc: no class {s}", .{name});
+}
+
+pub fn classOpt(comptime name: [:0]const u8) ?Class {
+    return objc_getClass(name);
+}
+
+pub fn hasProperty(obj: Object, name: [:0]const u8) bool {
+    return class_getProperty(object_getClass(obj), name) != null;
 }
 
 pub fn sel(name: [:0]const u8) SEL {
@@ -148,6 +157,28 @@ pub fn fromNSString(str: ?Object) []const u8 {
     const s = str orelse return "";
     const p = msg(?[*:0]const u8, s, "UTF8String", .{}) orelse return "";
     return std.mem.span(p);
+}
+
+/// The UTF-8 string of an NSURL (`absoluteString`), valid until the
+/// current `Pool` pops. A file URL is given as its path URL
+/// (`file:///Users/…/a.zip`): Finder puts file reference URLs
+/// (`file:///.file/id=…`) on the pasteboard, which name no file outside
+/// Foundation. One whose file is gone is kept as it is.
+pub fn fromNSURL(url: ?Object) []const u8 {
+    const u = url orelse return "";
+    const path_url = if (msg(BOOL, u, "isFileURL", .{})) msg(?Object, u, "filePathURL", .{}) orelse u else u;
+    return fromNSString(msg(?Object, path_url, "absoluteString", .{}));
+}
+
+/// The `absoluteString` of each NSURL in the NSArray `urls`, copied into `a`:
+/// the links `on_open_urls` is given (macOS, iOS).
+pub fn urlStrings(a: std.mem.Allocator, urls: Object) ![]const []const u8 {
+    const list = try a.alloc([]const u8, msg(NSUInteger, urls, "count", .{}));
+    for (list, 0..) |*s, i| {
+        const url = msg(Object, urls, "objectAtIndex:", .{@as(NSUInteger, i)});
+        s.* = try a.dupe(u8, fromNSString(msg(?Object, url, "absoluteString", .{})));
+    }
+    return list;
 }
 
 /// A method of a class defined at run time.
@@ -298,9 +329,47 @@ pub fn BlockRet(comptime Ctx: type, comptime Args: []const type, comptime Ret: t
 }
 
 pub const dispatch_semaphore_t = *opaque {};
+pub const dispatch_source_t = *opaque {};
+pub const dispatch_source_type_t = *const opaque {};
+pub const DISPATCH_TIME_NOW: u64 = 0;
+extern "c" var _dispatch_source_type_timer: opaque {};
+extern "c" fn dispatch_source_create(kind: dispatch_source_type_t, handle: usize, mask: usize, queue: ?dispatch_queue_t) ?dispatch_source_t;
+extern "c" fn dispatch_source_set_timer(source: dispatch_source_t, start: u64, interval: u64, leeway: u64) void;
+extern "c" fn dispatch_source_set_event_handler_f(source: dispatch_source_t, handler: ?*const fn (?*anyopaque) callconv(.c) void) void;
+extern "c" fn dispatch_set_context(object: *anyopaque, context: ?*anyopaque) void;
+extern "c" fn dispatch_resume(object: *anyopaque) void;
+extern "c" fn dispatch_source_cancel(source: dispatch_source_t) void;
 pub extern "c" fn dispatch_semaphore_create(value: isize) dispatch_semaphore_t;
 pub extern "c" fn dispatch_semaphore_wait(sem: dispatch_semaphore_t, timeout: u64) isize;
 pub extern "c" fn dispatch_semaphore_signal(sem: dispatch_semaphore_t) isize;
 pub extern "c" fn dispatch_release(obj: *anyopaque) void;
 pub const DISPATCH_TIME_FOREVER: u64 = std.math.maxInt(u64);
 pub extern "c" fn NSAccessibilityPostNotificationWithUserInfo(element: Object, notification: Object, user_info: ?Object) void;
+
+pub fn dispatchTime(when: u64, delta: i64) u64 {
+    return dispatch_time(when, delta);
+}
+
+pub fn dispatchSourceTimerCreate(queue: ?dispatch_queue_t) ?dispatch_source_t {
+    return dispatch_source_create(@ptrCast(&_dispatch_source_type_timer), 0, 0, queue);
+}
+
+pub fn dispatchSourceSetTimer(source: dispatch_source_t, start: u64, interval: u64, leeway: u64) void {
+    dispatch_source_set_timer(source, start, interval, leeway);
+}
+
+pub fn dispatchSourceSetEventHandler(source: dispatch_source_t, handler: ?*const fn (?*anyopaque) callconv(.c) void) void {
+    dispatch_source_set_event_handler_f(source, handler);
+}
+
+pub fn dispatchSetContext(object: *anyopaque, context: ?*anyopaque) void {
+    dispatch_set_context(object, context);
+}
+
+pub fn dispatchResume(object: *anyopaque) void {
+    dispatch_resume(object);
+}
+
+pub fn dispatchSourceCancel(source: dispatch_source_t) void {
+    dispatch_source_cancel(source);
+}

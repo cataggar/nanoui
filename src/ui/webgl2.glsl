@@ -272,7 +272,7 @@ vec4 shade(Varyings v, Instance i) {
         if (i.border_width > 0.0) { a *= clamp((i.radius - v.world.x) / i.border_width, 0.0, 1.0); }
         return vec4(i.color.rgb * a, a);
     }
-    if (i.kind == 13.0) {
+    if (i.kind == 14.0) {
         uint blob = uint(i.border_color.x + 0.5) | (uint(i.border_color.y + 0.5) << 16u);
         vec2 ems_per_pixel = abs(i.uv.zw - i.uv.xy) / max(i.rect.zw * u_scale, vec2(1e-6));
         if (has_transform(i)) {
@@ -354,13 +354,13 @@ void main() {
         v.world = point.world;
         v.local = point.local - i.rect.xy;
         float edge_slack = (any(notEqual(i.m, vec4(1.0, 0.0, 0.0, 1.0))) || any(notEqual(i.mt.xy, vec2(0.0)))) ? 0.0001 : 0.0;
-        if (length(i.vel.xy) <= 0.5 && (i.kind == 0.0 || i.kind == 1.0 || i.kind == 3.0 || i.kind == 8.0 || i.kind == 12.0 || i.kind == 13.0)) {
+        if (length(i.vel.xy) <= 0.5 && (i.kind == 0.0 || i.kind == 1.0 || i.kind == 3.0 || i.kind == 8.0 || i.kind == 12.0 || i.kind == 14.0)) {
             if (any(lessThan(point.local, i.rect.xy - vec2(edge_slack))) || any(greaterThan(point.local, i.rect.xy + i.rect.zw + vec2(edge_slack)))) { discard; }
         }
-        if (i.kind == 1.0 || i.kind == 3.0 || i.kind == 8.0 || i.kind == 13.0) {
+        if (i.kind == 1.0 || i.kind == 3.0 || i.kind == 8.0 || i.kind == 14.0) {
             v.uv = i.uv.xy + v.local / i.rect.zw * (i.uv.zw - i.uv.xy);
         }
-    } else if (i.kind == 13.0) {
+    } else if (i.kind == 14.0) {
         vec2 px_pt = v.position.xy / u_scale;
         v.screen = px_pt;
         v.world = px_pt;

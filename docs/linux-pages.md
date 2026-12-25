@@ -4,6 +4,8 @@ The same pages macOS shows in WKWebView, in WebKitGTK. The public API does not
 change: `content = .{ .page = ... }`, `app.bind`, `nanoui.Event`, and
 `/nanoui.js` are the same on every platform.
 
+See [page navigation and request policy](page-navigation.md) for backend scope.
+
 ## What you need
 
 **WebKitGTK 2.40 or later**, at run time. Nothing is linked at build time:
@@ -70,10 +72,69 @@ table. The scheme is registered as secure and CORS-enabled, so module scripts,
 `fetch` and `crypto.subtle` work. The bridge (`src/bridge.js`) is the same file:
 WebKitGTK has WKWebView's `window.webkit.messageHandlers`.
 
+Released WebKit, here and on macOS and iOS, has no `requestIdleCallback`, so
+the bridge supplies one with `cancelIdleCallback`: a timer that gives each
+callback up to 50 ms, without waiting for the page to be idle. It is there in
+every page's main frame, a remote one's too, and not in iframes. It is a
+stopgap for this one API, not the start of a set of polyfills, and an engine
+that has its own keeps it.
+
 Each app has its own profile, `$XDG_DATA_HOME/<app>/webkit` and
 `$XDG_CACHE_HOME/<app>/webkit`, because every nanoui app has the same origin and
 would otherwise share its storage. A hidden run (`--nanoui-hidden`,
 `--nanoui-eval`) keeps nothing.
+
+## A custom title bar
+
+With `title_bar = .hidden`, the page reaches the top of the window. By
+default, GTK places its buttons over the page according to
+`gtk-decoration-layout`.
+Either side can be empty. Use `--app-region: drag` on the draggable strip
+and leave room for the buttons as in `examples/hello`. The bridge sets
+`--nanoui-titlebar-left`, `--nanoui-titlebar-right` and
+`--nanoui-titlebar-height` on the document root in CSS pixels.
+
+Use `--app-region: no-drag` on buttons inside the strip. Both pages and
+native views wait for the pointer to cross GTK's drag threshold before
+starting a window move, so a slight movement still allows a double click.
+
+Native views get the same measurements in `c.title_bar_insets` (left,
+right and top). To draw your own buttons and keep GTK's frame and resize
+edges, set `hide_caption_buttons = true`. GTK reserves no button space in
+this mode. In `examples/frameless`, set **Title bar** to **Hidden** and
+**Buttons** to **Custom** to try `kit.captionButtons`, or **None** to
+leave the bar empty. Turning **Frameless** on sets `decorations = false`,
+removing the frame and resize edges too.
+
+Up to 0.15, `.hidden` was ignored on Linux. What an existing app has to
+change is in [Upgrading from 0.15](windows-pages.md#upgrading-from-015).
+
+## Downloads
+
+`PageOptions.download` works as it does on macOS: `should_download` may
+refuse a download, `decide_destination` chooses a path now or later, and
+`on_complete` hears exactly one finished, failed or cancelled outcome for
+each download the app accepted, including those cancelled when the window
+closes. Navigating the page does not cancel a download. WebKitGTK writes
+into a staging directory beside the destination, and an existing file is
+replaced only when the transfer has finished. A body that ends short of its
+`Content-Length`, which WebKitGTK reports as finished, is reported failed and
+replaces nothing.
+
+On WebKitGTK the policy is asked once the response has arrived (so it has
+the suggested filename, MIME type and length). `is_main_frame` is false for
+an attachment a subframe loaded; a download a subframe starts with
+`<a download>` reports true, since WebKitGTK doesn't say which frame it came
+from. Like WKWebView, a page that takes downloads saves a response its main
+frame can't show, where WebKitGTK alone ignores it; a subframe's is still
+ignored, so a third-party frame can't start a download that way. Without
+`PageOptions.download` nanoui connects nothing, and WebKitGTK saves downloads
+to the user's Downloads folder itself.
+
+A download whose `download-started` arrives just after its window closed
+(while WebKit still holds the closed page's view) is intercepted and
+cancelled via a weak-referenced orphan guard on the session or context,
+preventing WebKitGTK from saving untracked files to the Downloads folder.
 
 ## What is not there yet
 
@@ -81,8 +142,7 @@ would otherwise share its storage. A hidden run (`--nanoui-hidden`,
   window.
 - The app's menu accelerators while a page has the keyboard: they reach native
   UI only. The page's own keys, copy and paste work.
-- `title_bar = .hidden` and `.popover`, which native windows on Linux don't have
-  either.
+- `title_bar = .popover` is macOS-only.
 - A limit on who can call the app. A page from the web can call its bound
   services, as it can on macOS and Windows: show only pages you trust with them.
 

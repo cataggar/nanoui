@@ -12,11 +12,19 @@
 //! decoration out, `announce` speaks.
 const std = @import("std");
 const types = @import("types.zig");
+const utf8 = @import("utf8.zig");
 const ctx_mod = @import("context.zig");
 const Context = ctx_mod.Context;
 const Theme = @import("theme.zig").Theme;
+const document_mod = @import("access_document.zig");
+pub const Document = document_mod.Document;
+pub const Paragraph = document_mod.Paragraph;
+pub const document = document_mod.publish;
 
-pub const Role = enum { button, tab, text_field, splitter, slider, checkbox, switch_toggle, radio_button, group, static_text, list, row, image, menu_button, popover, link };
+/// `listbox` holds a picker's results and `option` is one of them. Like a
+/// `list`, a listbox does not swallow what is inside it (`holdsElements`): its
+/// options (and any headings among them) are published as its children.
+pub const Role = enum { button, tab, text_field, splitter, slider, checkbox, switch_toggle, radio_button, group, static_text, list, row, image, menu_button, popover, link, listbox, option, progress_indicator };
 
 pub const Item = struct {
     id: u64,
@@ -24,6 +32,13 @@ pub const Item = struct {
     role: Role,
     label: []const u8,
     value: []const u8 = "",
+    /// Whole percent for a determinate progress indicator. Null means indeterminate.
+    progress_percent: ?u8 = null,
+    /// The control accepts a secret, even when it has no keyboard focus.
+    password: bool = false,
+    /// Publish inline controls in the same container as a custom text field.
+    /// Describe the text on the field itself. Secure fields retain their entire subtree.
+    expose_controls: bool = false,
     selected: bool = false,
     enabled: bool = true,
     /// Takes AXIncrement / AXDecrement (`Context.adjustable`).
@@ -31,8 +46,17 @@ pub const Item = struct {
     /// What happens when it is activated ("Opens the stop"), read after a pause.
     hint: []const u8 = "",
     header: bool = false,
+    /// A heading's level, 1 to 6; 0 lets the reader assume 2.
+    level: u8 = 0,
     /// Left out, with what is inside it (a decoration, a duplicate).
     hidden: bool = false,
+    /// The element this one operates: a query field's listbox (`controls`).
+    controls: u64 = 0,
+    /// An option's 1-based place among its listbox's options and their
+    /// count, when the rows drawn are not all of them (a virtualized list).
+    /// 0 derives it from the options drawn, in view or scrolled out of it.
+    position: u32 = 0,
+    set_size: u32 = 0,
 };
 
 /// What the system asks for, set by the platform before each frame, and
@@ -59,6 +83,8 @@ pub const Access = struct {
     announcement_len: usize = 0,
     /// The screen changed (`screenChanged`): VoiceOver starts again at its top.
     screen_changed: bool = false,
+    /// Documents custom editors published this frame (`document`).
+    documents: []const document_mod.Document = &.{},
 };
 
 /// The zoom text is drawn at: the view's, times Dynamic Type's.
@@ -102,7 +128,7 @@ pub fn textScaleOf(category: []const u8) f32 {
 /// Speaks `message` after this frame (VoiceOver's announcement): a stop
 /// starred, a bus arriving. The last one in a frame wins.
 pub fn announce(c: *Context, message: []const u8) void {
-    const n = @min(message.len, c.access.announcement.len);
+    const n = utf8.floorBoundary(message, c.access.announcement.len);
     @memcpy(c.access.announcement[0..n], message[0..n]);
     c.access.announcement_len = n;
 }
@@ -117,21 +143,52 @@ pub const Describe = struct {
     role: Role = .button,
     label: []const u8 = "",
     value: []const u8 = "",
+    /// Whole percent for a determinate progress indicator. Null means indeterminate.
+    progress_percent: ?u8 = null,
+    /// The control accepts a secret, even when it has no keyboard focus.
+    password: bool = false,
+    expose_controls: bool = false,
     hint: []const u8 = "",
     selected: bool = false,
     enabled: bool = true,
     header: bool = false,
+    /// A heading's level, 1 to 6 (with `header`); 0 lets the reader assume 2.
+    level: u8 = 0,
+    /// See `Item.controls`, `Item.position` and `Item.set_size`.
+    controls: u64 = 0,
+    position: u32 = 0,
+    set_size: u32 = 0,
 };
 
 /// Box `index` as one element, labeled so (its text when `label` is
-/// empty); what is inside it is read as part of it.
+/// empty); what is inside it is read as part of it. A container role
+/// (`holdsElements`: `.list`, `.listbox`) is the exception: its rows and tabs stay
+/// elements of their own, each naming it as its `container`.
 pub fn describe(c: *Context, index: u32, d: Describe) void {
     const n = c.a11y_items.items.len;
     c.addA11y(index, d.role, d.label, d.value, d.selected, d.enabled);
     if (c.a11y_items.items.len == n) return;
     const it = &c.a11y_items.items[n];
     it.hint = if (d.hint.len > 0) (c.alloc().dupe(u8, d.hint) catch d.hint) else "";
+    it.password = d.password;
+    it.progress_percent = d.progress_percent;
     it.header = d.header;
+    it.level = @min(d.level, 6);
+    it.expose_controls = d.expose_controls;
+    it.controls = d.controls;
+    it.position = d.position;
+    it.set_size = d.set_size;
+}
+
+/// Box `field_id` (a picker's query) operates listbox `listbox_id`: the
+/// listbox's selected option becomes the field's active descendant. Call it
+/// once both are described in this frame; the field's own registration (the
+/// first for its box) is the one changed.
+pub fn controls(c: *Context, field_id: u64, listbox_id: u64) void {
+    for (c.a11y_items.items) |*it| if (it.id == field_id and !it.hidden) {
+        it.controls = listbox_id;
+        return;
+    };
 }
 
 /// Box `index` and what is inside it, left out: a decoration.
@@ -145,6 +202,10 @@ pub const Element = struct {
     role: Role,
     label: []const u8,
     value: []const u8 = "",
+    /// Whole percent for a determinate progress indicator. Null means indeterminate.
+    progress_percent: ?u8 = null,
+    /// The control accepts a secret, even when it has no keyboard focus.
+    password: bool = false,
     hint: []const u8 = "",
     /// Its visible part, in view points (clipped by scrolling parents).
     rect: types.Rect,
@@ -152,23 +213,57 @@ pub const Element = struct {
     enabled: bool = true,
     adjustable: bool = false,
     header: bool = false,
+    /// A heading's level, 1 to 6; 0 lets the reader assume 2.
+    level: u8 = 0,
+    /// The nearest container (`holdsElements`) this element is inside, by
+    /// id: rows in a `.list` make a list box and tabs a tab list; a
+    /// `.listbox`'s options (and headings among them) are its children. 0 when none,
+    /// or when the container itself is not published (clipped out of view).
+    container: u64 = 0,
     /// Made by `tree`, not registered by a widget.
     implied: bool = false,
+    /// A field's listbox (`controls`).
+    controls: u64 = 0,
+    /// For a field that controls a listbox: its selected, enabled option,
+    /// where the keyboard acts while focus stays in the field. Derived from
+    /// `selected`, so it cannot go stale.
+    active_descendant: u64 = 0,
+    /// An option's 1-based place among its listbox's options, and their count.
+    position: u32 = 0,
+    set_size: u32 = 0,
 };
 
-/// Text this size or larger, outside any element, is a heading.
+/// Progress values are queried from the current element. Changing the
+/// percentage is not a layout change, but becoming determinate is.
+pub fn hashLayoutValue(h: *std.hash.Wyhash, element: Element) void {
+    if (element.role == .progress_indicator) {
+        h.update(&.{@intFromBool(element.progress_percent != null)});
+    } else {
+        h.update(element.value);
+    }
+}
+
+/// Text this size or larger, outside any element, is a heading; from
+/// `top_heading_size` on, a first-level one.
 pub const heading_size: f32 = 20;
+pub const top_heading_size: f32 = 28;
 
 /// The frame's elements in reading order (the order the view built its
 /// boxes), their strings in `arena`.
 pub fn tree(c: *Context, arena: std.mem.Allocator, out: *std.ArrayList(Element)) !void {
     const nodes = c.nodes.items;
     if (nodes.len == 0) return;
-    const Flag = packed struct { claimed: bool = false, hidden: bool = false };
+    const Flag = packed struct { claimed: bool = false, hidden: bool = false, editor_content: bool = false };
     const flags = try arena.alloc(Flag, nodes.len);
     const clips = try arena.alloc(types.Rect, nodes.len);
+    // The published container (`holdsElements`) each box is inside, 0 when none.
+    const containers = try arena.alloc(u64, nodes.len);
     const items = try arena.alloc(?u32, nodes.len);
     @memset(items, null);
+    const first = out.items.len;
+    // Each published listbox's options so far, drawn ones scrolled or clipped
+    // out of view included: an option's place and the set size count them all.
+    var options: std.AutoHashMapUnmanaged(u64, u32) = .empty;
     for (c.a11y_items.items, 0..) |it, k| if (it.node_index < nodes.len) {
         // The first registration of a box is its own (a field's, before an app's).
         if (items[it.node_index] == null or it.hidden) items[it.node_index] = @intCast(k);
@@ -177,14 +272,17 @@ pub fn tree(c: *Context, arena: std.mem.Allocator, out: *std.ArrayList(Element))
     for (nodes, 0..) |n, i| {
         var f: Flag = .{};
         var clip = view;
+        var container: u64 = 0;
         if (n.parent != ctx_mod.none and n.parent < i) {
             f = flags[n.parent];
             clip = clips[n.parent];
+            container = containers[n.parent];
             const p = nodes[n.parent];
             if (p.style.scroll or p.style.scroll_x or p.style.clip) clip = intersect(clip, p.rect);
         }
         if (n.style.opacity <= 0.01) f.hidden = true;
         clips[i] = clip;
+        containers[i] = container;
         defer flags[i] = f;
         if (f.hidden or f.claimed) continue;
         const vis = intersect(clip, n.rect);
@@ -194,14 +292,31 @@ pub fn tree(c: *Context, arena: std.mem.Allocator, out: *std.ArrayList(Element))
                 f.hidden = true;
                 continue;
             }
-            f.claimed = true;
+            // A container (a list, a listbox) holds its rows, tabs and options
+            // as elements of their own.
+            const holds = holdsElements(it.role);
+            if (it.role == .text_field and it.expose_controls and !it.password) {
+                f.editor_content = true;
+            } else if (holds) {
+                f.editor_content = false;
+            } else {
+                f.claimed = true;
+            }
+            const place: u32 = if (it.role != .option) 0 else if (options.getPtr(container)) |count| place: {
+                count.* += 1;
+                break :place count.*;
+            } else 0;
             if (vis.w <= 0 or vis.h <= 0) continue;
             // A text field's child text is its typed value (or password bullets),
             // never its accessible name; when it has no placeholder, let a caption
             // before it on the same line name it.
-            var label = if (it.label.len > 0) it.label else if (it.role == .text_field) "" else try textOf(c, arena, @intCast(i));
+            var label = if (it.label.len > 0) it.label else if (it.role == .text_field or holds) "" else try textOf(c, arena, @intCast(i));
             if (label.len == 0) label = takeCaption(out, vis);
-            try out.append(arena, .{ .id = it.id, .role = it.role, .label = label, .value = it.value, .hint = it.hint, .rect = vis, .selected = it.selected, .enabled = it.enabled, .adjustable = it.adjustable, .header = it.header });
+            try out.append(arena, .{ .id = it.id, .role = it.role, .label = label, .value = it.value, .progress_percent = it.progress_percent, .password = it.password, .hint = it.hint, .rect = vis, .selected = it.selected, .enabled = it.enabled, .adjustable = it.adjustable, .header = it.header, .level = it.level, .container = container, .controls = it.controls, .position = if (it.position > 0) it.position else place, .set_size = it.set_size });
+            // Only a published container is named: the rows of one clipped out
+            // of view stand alone (or in the container around it).
+            if (holds) containers[i] = it.id;
+            if (it.role == .listbox) try options.put(arena, it.id, 0);
             continue;
         }
         if (n.interactive and !n.style.scroll and !n.style.scroll_x and !holdsControls(c, items, @intCast(i))) {
@@ -209,17 +324,45 @@ pub fn tree(c: *Context, arena: std.mem.Allocator, out: *std.ArrayList(Element))
             if (label.len == 0) continue;
             f.claimed = true;
             if (vis.w <= 0 or vis.h <= 0) continue;
-            try out.append(arena, .{ .id = n.id, .role = .button, .label = label, .rect = vis, .implied = true });
+            try out.append(arena, .{ .id = n.id, .role = .button, .label = label, .rect = vis, .container = container, .implied = true });
             continue;
         }
+        if (f.editor_content) continue;
         switch (n.content) {
             .text => |t| {
-                if (vis.w <= 0 or vis.h <= 0 or std.mem.trim(u8, t.str, " \t\n").len == 0) continue;
-                try out.append(arena, .{ .id = n.id, .role = .static_text, .label = t.str, .rect = vis, .header = t.style.size >= heading_size, .implied = true });
+                // Heard whole, though it may be drawn cut to fit.
+                if (vis.w <= 0 or vis.h <= 0 or std.mem.trim(u8, t.says(), " \t\n").len == 0) continue;
+                const header = t.style.size >= heading_size;
+                const level: u8 = if (!header) 0 else if (t.style.size >= top_heading_size) 1 else 2;
+                try out.append(arena, .{ .id = n.id, .role = .static_text, .label = t.says(), .rect = vis, .header = header, .level = level, .container = container, .implied = true });
             },
             else => {},
         }
     }
+    relate(out.items[first..], &options);
+}
+
+/// Fills what follows from the listboxes: each option's set size (`counts`:
+/// every option drawn in its listbox, in view or not) and each field's
+/// active descendant (its listbox's selected option).
+fn relate(els: []Element, counts: *const std.AutoHashMapUnmanaged(u64, u32)) void {
+    if (counts.count() == 0) return;
+    for (els) |*e| if (e.role == .option and e.set_size == 0) {
+        if (counts.get(e.container)) |n| e.set_size = n;
+    };
+    for (els) |*e| {
+        if (e.controls == 0 or !counts.contains(e.controls)) continue;
+        for (els) |o| if (o.role == .option and o.container == e.controls and o.selected and o.enabled) {
+            e.active_descendant = o.id;
+            break;
+        };
+    }
+}
+
+/// A role whose element does not claim what is inside it: its rows, tabs and
+/// headings stay elements of their own, each naming it as its `container`.
+pub fn holdsElements(role: Role) bool {
+    return role == .list or role == .listbox;
 }
 
 /// The text just before an unlabeled control on its line ("Volume" left
@@ -244,8 +387,9 @@ fn holdsControls(c: *Context, items: []const ?u32, i: u32) bool {
     return false;
 }
 
-/// The text inside box `i`, its pieces joined with ", "; an icon's name
-/// in words when there is no text ("Back" for a chevron.left).
+/// The text inside box `i`, its pieces whole (though drawn cut) and joined
+/// with ", "; an icon's name in words when there is no text ("Back" for a
+/// chevron.left).
 pub fn textOf(c: *Context, arena: std.mem.Allocator, i: u32) ![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
     var icon: []const u8 = "";
@@ -259,7 +403,7 @@ fn collectText(c: *Context, arena: std.mem.Allocator, i: u32, buf: *std.ArrayLis
     if (n.style.opacity <= 0.01) return;
     switch (n.content) {
         .text => |t| {
-            const s = std.mem.trim(u8, t.str, " \t\n");
+            const s = std.mem.trim(u8, t.says(), " \t\n");
             if (s.len > 0) {
                 if (buf.items.len > 0) try buf.appendSlice(arena, ", ");
                 try buf.appendSlice(arena, s);

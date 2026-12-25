@@ -1,5 +1,6 @@
-//! The app basics: haptic taps, the device's location, and a value kept
-//! between launches. In the iOS Simulator, set a location with
+//! The app basics: haptic taps (and a slider whose stops click as the
+//! knob snaps to them, on a Force Touch trackpad too), the device's
+//! location, and a value kept between launches. In the iOS Simulator, set a location with
 //! `xcrun simctl location <device> set 1.3145,103.9100`.
 const std = @import("std");
 const nanoui = @import("nanoui");
@@ -12,6 +13,10 @@ const Basics = struct {
     unsupported: bool = false,
     launches: u32 = 0,
     taps: u32 = 0,
+    /// The snapping slider: its value, and which stop it rests on.
+    snap: f32 = 0.5,
+    landing: nanoui.haptics.Detents = .{},
+    sliding: bool = false,
 
     fn view(s: *Basics, c: *ui.Context) void {
         const sa = c.safe_area;
@@ -22,21 +27,68 @@ const Basics = struct {
         s.card(c, "Location", s.whereText(c));
         s.card(c, "Kept between launches", c.print("Launched {d}x", .{s.launches}));
         s.card(c, "Haptics", c.print("{d} taps", .{s.taps}));
-        const row = ui.div(c).row().gap(10);
+        const row = ui.div(c).row().wrapRows(8).gap(10);
         defer row.end();
-        inline for (.{ "Light", "Medium", "Heavy", "Select", "Done" }) |label| {
+        const Effect = union(enum) {
+            impact: nanoui.haptics.Impact,
+            notice: nanoui.haptics.Notice,
+            selection,
+        };
+        const controls = [_]struct { label: []const u8, effect: Effect }{
+            .{ .label = "Light", .effect = .{ .impact = .light } },
+            .{ .label = "Medium", .effect = .{ .impact = .medium } },
+            .{ .label = "Heavy", .effect = .{ .impact = .heavy } },
+            .{ .label = "Select", .effect = .selection },
+            .{ .label = "Done", .effect = .{ .notice = .success } },
+            .{ .label = "Warning", .effect = .{ .notice = .warning } },
+            .{ .label = "Error", .effect = .{ .notice = .failure } },
+        };
+        for (controls) |control| {
             const b = ui.div(c).px(14).py(10).rounded(14).bg(.hex(0x111111));
-            ui.text(c, label, .{ .size = 15, .color = .white });
+            ui.text(c, control.label, .{ .size = 15, .color = .white });
             if (b.clicked()) {
                 s.taps += 1;
-                if (comptime std.mem.eql(u8, label, "Light")) nanoui.haptics.impact(.light);
-                if (comptime std.mem.eql(u8, label, "Medium")) nanoui.haptics.impact(.medium);
-                if (comptime std.mem.eql(u8, label, "Heavy")) nanoui.haptics.impact(.heavy);
-                if (comptime std.mem.eql(u8, label, "Select")) nanoui.haptics.selection();
-                if (comptime std.mem.eql(u8, label, "Done")) nanoui.haptics.notify(.success);
+                switch (control.effect) {
+                    .impact => |weight| nanoui.haptics.impact(weight),
+                    .notice => |notice| nanoui.haptics.notify(notice),
+                    .selection => nanoui.haptics.selection(),
+                }
             }
             b.end();
         }
+        s.snapSlider(c);
+    }
+
+    const stops = [_]f32{ 0, 1.0 / 3.0, 0.5, 2.0 / 3.0, 1 };
+
+    /// A slider with stops at its ends, thirds and half: dragged near one,
+    /// the knob snaps onto it and the haptic plays, once, as it does.
+    fn snapSlider(s: *Basics, c: *ui.Context) void {
+        const run: f32 = 260;
+        const knob: f32 = 22;
+        const slider = ui.div(c).w(run + knob).h(32).control();
+        defer slider.end();
+        const it = slider.interaction();
+        if (it.pressed) if (it.rect) |rect| {
+            if (!s.sliding) {
+                s.landing.reset();
+                nanoui.haptics.prepare();
+            }
+            s.sliding = true;
+            s.snap = std.math.clamp((c.input.mouse.x - rect.x - knob / 2) / run, 0, 1);
+            if (s.landing.update(s.snap, &stops, .{ .radius = 0.03, .hysteresis = 0.01 }, .drag) != null)
+                nanoui.haptics.perform(.alignment, .{});
+            c.changed = true;
+        };
+        if (!it.pressed and s.sliding) {
+            s.sliding = false;
+            if (s.landing.at) |i| s.snap = stops[i];
+        }
+        // On a stop, the knob sits on it: the click and the snap together.
+        const shown = if (s.landing.at) |i| stops[i] else s.snap;
+        ui.div(c).absolute().offset(knob / 2, 14).w(run).h(4).roundedFull().bg(.hex(0xD1D1D6)).end();
+        for (stops) |t| ui.div(c).absolute().offset(knob / 2 + t * run - 1, 9).w(2).h(14).bg(.hex(0xAEAEB2)).end();
+        ui.div(c).absolute().offset(shown * run, 5).size(knob, knob).roundedFull().bg(.hex(0x111111)).end();
     }
 
     fn card(_: *Basics, c: *ui.Context, title: []const u8, body: []const u8) void {

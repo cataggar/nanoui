@@ -9,14 +9,18 @@ const ui = @import("ui/ui.zig");
 const App = @import("app.zig").App;
 const Window = @import("window.zig").Window;
 
-const Page = struct {
-    fn view(_: *Page, c: *ui.Context) void {
+test {
+    _ = @import("tests_window_tabs.zig");
+}
+
+pub const Page = struct {
+    pub fn view(_: *Page, c: *ui.Context) void {
         ui.text(c, "window", .{});
     }
 };
 
 /// An app that runs hidden: no Dock icon, no menus, no focus.
-fn makeApp(gpa: std.mem.Allocator) !*App {
+pub fn makeApp(gpa: std.mem.Allocator) !*App {
     const app = try gpa.create(App);
     app.* = .{
         .gpa = gpa,
@@ -29,7 +33,7 @@ fn makeApp(gpa: std.mem.Allocator) !*App {
     return app;
 }
 
-fn freeApp(app: *App) void {
+pub fn freeApp(app: *App) void {
     while (app.windows.items.len > 0) app.windows.items[app.windows.items.len - 1].close();
     @import("ui/surface_wake.zig").sweep();
     app.windows.deinit(app.gpa);
@@ -43,6 +47,80 @@ fn styleMask(w: *Window) objc.NSUInteger {
 
 fn yes(w: *Window, comptime selector: [:0]const u8) bool {
     return objc.msg(objc.BOOL, w.nswindow, selector, .{}) == objc.YES;
+}
+
+test "Backdrop: AppKit chooses a material, reuses it for tint and restores the content and focus" {
+    const app = try makeApp(testing.allocator);
+    defer freeApp(app);
+    var p: Page = .{};
+    const w = try app.newWindow(.{ .visible = false, .content = .{ .view = .init(&p, Page.view) } });
+    const s = w.surface.?;
+    const original = objc.msg(objc.Object, w.nswindow, "contentView", .{});
+    const original_color = objc.retain(objc.msg(objc.Object, w.nswindow, "backgroundColor", .{}));
+    defer objc.release(original_color);
+    const was_opaque = yes(w, "isOpaque");
+    const glass = objc.classOpt("NSGlassEffectView") != null;
+    try testing.expect(w.supportsBackdrop(.none));
+    try testing.expect(w.supportsBackdrop(.auto));
+    try testing.expect(w.supportsBackdrop(.blur));
+    try testing.expectEqual(glass, w.supportsBackdrop(.liquid_glass));
+    try testing.expect(!w.supportsBackdrop(.mica));
+    try testing.expect(!w.supportsBackdrop(.background_effect));
+    try testing.expect(objc.msg(bool, w.nswindow, "makeFirstResponder:", .{s.nsview}));
+    w.setBackdrop(.auto, .{});
+    const effect = objc.msg(objc.Object, w.nswindow, "contentView", .{});
+    const Backdrop = @import("window_types.zig").Backdrop;
+    const chosen: Backdrop = if (glass) .liquid_glass else .vibrancy;
+    try testing.expectEqual(chosen, w.effectiveBackdrop());
+    if (glass) {
+        try testing.expectEqual(0, objc.msg(objc.NSInteger, effect, "style", .{}));
+        try testing.expectEqual(0, objc.msg(objc.CGFloat, effect, "cornerRadius", .{}));
+        try testing.expectEqual(original, objc.msg(objc.Object, effect, "contentView", .{}));
+    }
+    w.setBackdrop(.liquid_glass, .{ .opacity = 0.35 });
+    s.frame();
+    try testing.expectEqual(chosen, w.effectiveBackdrop());
+    try testing.expectEqual(effect, objc.msg(objc.Object, w.nswindow, "contentView", .{}));
+    try testing.expectEqual(!s.ctx.access.reduce_transparency, s.ctx.transparent_root);
+    try testing.expectEqual(@as(f32, if (s.ctx.access.reduce_transparency) 1 else 0.35), s.ctx.node(0).style.background.?.a);
+    w.setBackdrop(.blur, .{});
+    const vibrancy = objc.msg(objc.Object, w.nswindow, "contentView", .{});
+    try testing.expectEqual(Backdrop.vibrancy, w.effectiveBackdrop());
+    try testing.expectEqual(21, objc.msg(objc.NSInteger, vibrancy, "material", .{}));
+    try testing.expectEqual(0, objc.msg(objc.NSInteger, vibrancy, "blendingMode", .{}));
+    w.setBackdrop(.none, .{});
+    s.frame();
+    try testing.expect(!s.ctx.transparent_root);
+    try testing.expectEqual(was_opaque, yes(w, "isOpaque"));
+    try testing.expect(objc.msg(bool, original_color, "isEqual:", .{objc.msg(objc.Object, w.nswindow, "backgroundColor", .{})}));
+    try testing.expectEqual(original, objc.msg(objc.Object, w.nswindow, "contentView", .{}));
+    try testing.expectEqual(s.nsview, objc.msg(objc.Object, w.nswindow, "firstResponder", .{}));
+}
+
+test "Backdrop: a stage attached over a material stays under Metal after switching it off" {
+    const app = try makeApp(testing.allocator);
+    defer freeApp(app);
+    var p: Page = .{};
+    const w = try app.newWindow(.{
+        .visible = false,
+        .decorations = false,
+        .backdrop = .auto,
+        .content = .{ .view = .init(&p, Page.view) },
+    });
+    const s = w.surface.?;
+    const stage = objc.new("NSView");
+    defer objc.release(stage);
+    s.attachBackdrop(stage);
+    const host = objc.msg(objc.Object, stage, "superview", .{});
+    try testing.expectEqual(host, w.backdrop_saved.?.content);
+    w.setBackdrop(.blur, .{});
+    w.setBackdrop(.background_effect, .{});
+    s.frame();
+    try testing.expect(w.effectiveBackdrop() == .none);
+    try testing.expectEqual(host, objc.msg(objc.Object, w.nswindow, "contentView", .{}));
+    try testing.expectEqual(host, objc.msg(objc.Object, s.nsview, "superview", .{}));
+    try testing.expect(s.ctx.transparent_root);
+    try testing.expectEqual(0, s.ctx.root_alpha);
 }
 
 test "a window without decorations is borderless and still takes keys" {
@@ -62,63 +140,6 @@ test "a window without decorations is borderless and still takes keys" {
     try testing.expect(yes(bare, "canBecomeMainWindow"));
     try testing.expect(yes(panel, "canBecomeKeyWindow"));
     try testing.expect(objc.msg(objc.BOOL, panel.nswindow, "isKindOfClass:", .{objc.class("NSPanel")}) == objc.YES);
-}
-
-test "hidden performClose closes directly without asking AppKit" {
-    const app = try makeApp(testing.allocator);
-    defer freeApp(app);
-    var p: Page = .{};
-    var asked: usize = 0;
-    const check = struct {
-        fn close(ctx: *anyopaque, _: *Window) bool {
-            const count: *usize = @ptrCast(@alignCast(ctx));
-            count.* += 1;
-            return false;
-        }
-    };
-    const win = try app.newWindow(.{
-        .title = "hidden",
-        .width = 200,
-        .height = 120,
-        .visible = false,
-        .should_close = .{ .ctx = &asked, .func = check.close },
-        .content = .{ .view = .init(&p, Page.view) },
-    });
-    win.performClose();
-    try testing.expectEqual(@as(usize, 0), asked);
-    try testing.expectEqual(@as(usize, 0), app.windows.items.len);
-}
-
-test "hidden windows form and reorder a native tab group" {
-    const app = try makeApp(testing.allocator);
-    defer freeApp(app);
-    var p: Page = .{};
-    const options: @import("window.zig").Options = .{
-        .title = "tab",
-        .width = 200,
-        .height = 120,
-        .visible = false,
-        .tabbing_disallowed = false,
-        .content = .{ .view = .init(&p, Page.view) },
-    };
-    const a = try app.newWindow(options);
-    const b = try app.newWindow(options);
-    const c = try app.newWindow(options);
-    try testing.expect(a.addTab(b, true));
-    try testing.expect(b.addTab(c, true));
-    try testing.expectEqual(@as(usize, 3), a.tabCount());
-    try testing.expectEqual(@as(?usize, 0), a.tabIndex());
-    try testing.expectEqual(@as(?usize, 1), b.tabIndex());
-    try testing.expectEqual(@as(?usize, 2), c.tabIndex());
-    try testing.expect(a.tabAt(0) == a);
-    try testing.expect(a.tabAt(1) == b);
-    try testing.expect(a.tabAt(2) == c);
-    try testing.expect(a.tabAt(3) == null);
-    try testing.expect(a.moveTab(2));
-    try testing.expectEqual(@as(?usize, 2), a.tabIndex());
-    try testing.expect(!a.moveTab(1));
-    try testing.expect(a.moveTab(-1));
-    try testing.expectEqual(@as(?usize, 1), a.tabIndex());
 }
 
 test "skip_taskbar leaves Command-` and the Window menu, all_spaces still joins every Space" {
@@ -155,6 +176,31 @@ test "opacity is the window's alpha, at creation and after" {
     }
 }
 
+test "hide_caption_buttons hides only a hidden title bar's lights, keeping the frame" {
+    const app = try makeApp(testing.allocator);
+    defer freeApp(app);
+    var p: Page = .{};
+    const content = @import("window.zig").Content{ .view = .init(&p, Page.view) };
+    const normal = try app.newWindow(.{ .visible = false, .hide_caption_buttons = true, .content = content });
+    const lights = try app.newWindow(.{ .visible = false, .title_bar = .hidden, .content = content });
+    const custom = try app.newWindow(.{
+        .visible = false,
+        .title_bar = .hidden,
+        .hide_caption_buttons = true,
+        .traffic_lights = .{ .x = 24, .y = 24 },
+        .content = content,
+    });
+    try testing.expectEqual(styleMask(lights), styleMask(custom));
+    custom.setSize(640, 480);
+    try testing.expect(!custom.can_place_lights and custom.lights == null);
+    for ([_]*Window{ normal, lights, custom }) |win| {
+        for (0..3) |i| {
+            const b = objc.msg(objc.Object, win.nswindow, "standardWindowButton:", .{@as(objc.NSUInteger, i)});
+            try testing.expectEqual(win == custom, objc.msg(objc.BOOL, b, "isHidden", .{}) == objc.YES);
+        }
+    }
+}
+
 test "traffic_lights puts the buttons in a taller bar, and clicks beside them reach the view" {
     const app = try makeApp(testing.allocator);
     defer freeApp(app);
@@ -188,6 +234,8 @@ test "traffic_lights puts the buttons in a taller bar, and clicks beside them re
     const h = objc.msg(objc.CGRect, theme_frame, "bounds", .{}).size.height;
     const hit = objc.msg(?objc.Object, theme_frame, "hitTest:", .{objc.CGPoint{ .x = 300, .y = h - 40 }}) orelse return error.NoHit;
     try testing.expect(objc.msg(objc.BOOL, hit, "isDescendantOf:", .{content}) == objc.YES);
+    // The hit view must also keep the press so its controls can handle it.
+    try testing.expect(objc.msg(objc.BOOL, hit, "mouseDownCanMoveWindow", .{}) == objc.NO);
 }
 
 test "traffic_lights repairs a layout that finishes after its frame notification" {
@@ -468,6 +516,15 @@ test "the view's theme choice draws that theme and sets the window's appearance"
     try testing.expect(p.seen.?.dark);
     try testing.expectEqualStrings("NSAppearanceNameDarkAqua", appearanceName(w));
 
+    w.setTheme(ui.Theme.light);
+    w.surface.?.frame();
+    try testing.expect(!p.seen.?.dark);
+    try testing.expectEqualStrings("NSAppearanceNameAqua", appearanceName(w));
+    w.setTheme(null);
+    w.surface.?.frame();
+    try testing.expect(p.seen.?.dark);
+    try testing.expectEqualStrings("NSAppearanceNameDarkAqua", appearanceName(w));
+
     p.chosen = ui.Theme.light;
     w.surface.?.frame();
     try testing.expect(!p.seen.?.dark);
@@ -510,4 +567,33 @@ test "closing during a theme change stops the frame" {
     try testing.expect(!p.rebuilt_after_close);
     try testing.expectEqual(@as(usize, 0), app.windows.items.len);
     try testing.expect(wake.find(token) == null);
+}
+
+fn drawableSize(w: *Window) objc.CGSize {
+    return objc.msg(objc.CGSize, w.surface.?.renderer.layer, "drawableSize", .{});
+}
+
+test "a window hidden lets its drawables go, as one covered does" {
+    const app = try makeApp(testing.allocator);
+    defer freeApp(app);
+    var p: Page = .{};
+    const w = try app.newWindow(.{ .title = "hidden", .width = 200, .height = 120, .visible = false, .content = .{ .view = .init(&p, Page.view) } });
+    const s = w.surface.?;
+    // As if it had been shown and drawn: the window itself stays off screen.
+    s.is_visible = true;
+    try testing.expect(drawableSize(w).width > 1);
+
+    // One point square, in pixels at the surface's scale.
+    const point: f64 = @max(1, @round(s.scale));
+    w.hide();
+    try testing.expect(!s.is_visible);
+    try testing.expect(s.released);
+    try testing.expect(s.pending);
+    try testing.expectEqual(point, drawableSize(w).width);
+    try testing.expectEqual(point, drawableSize(w).height);
+
+    // AppKit's occlusion change, when it comes, finds nothing more to do.
+    s.occlusionChanged();
+    try testing.expect(s.released);
+    try testing.expectEqual(point, drawableSize(w).width);
 }

@@ -8,7 +8,11 @@ const wk = @import("linux/webkit.zig");
 const page = @import("page.zig");
 const page_drop = @import("page_drop.zig");
 const page_request = @import("page_request.zig");
+const page_ipc = @import("page_ipc.zig");
 const linux_drop = @import("linux/page_drop.zig");
+const page_scope = @import("linux/page_scope.zig");
+const file_drag = @import("page_webkitgtk_file_drag.zig");
+const page_download = @import("linux/page_download.zig");
 const window_mod = @import("linux/window.zig");
 const app_mod = @import("linux/app.zig");
 const ipc = @import("ipc.zig").ipc(window_mod.Window, app_mod.App);
@@ -26,14 +30,20 @@ pub const Page = struct {
     policy_signal: c_ulong = 0,
     load_changed_signal: c_ulong = 0,
     load_failed_signal: c_ulong = 0,
-    scope: page_request.ActiveScope = .{},
-    scope_started: bool = false,
+    scope: page_scope.LoadScope = .{},
     drop_session: page_drop.Session = .{},
     drop_gtk: linux_drop.State(Page) = .{},
+    file_drag: file_drag.Host = .{},
     drop_busy: usize = 0,
+    downloads: page_download.Tracker = .{},
+    download_busy: usize = 0,
+    nav_busy: usize = 0,
     /// The turn's flush, while one is waiting; a page closed under it
     /// cancels it, so it never fires into freed memory.
     flush_source: c_uint = 0,
+    /// What marks the top frame's messages: the signal names no frame, and
+    /// one without this came from a subframe.
+    ipc_tag: page_ipc.Tag = undefined,
 
     pub fn enterDrop(self: *Page) void {
         self.drop_busy += 1;
@@ -41,31 +51,70 @@ pub const Page = struct {
 
     pub fn leaveDrop(self: *Page) void {
         self.drop_busy -= 1;
-        if (self.drop_busy == 0 and self.queue.dead and !self.queue.dispatching) {
+        self.maybeFree();
+    }
+
+    pub fn enterDownload(self: *Page) void {
+        self.download_busy += 1;
+    }
+
+    pub fn leaveDownload(self: *Page) void {
+        self.download_busy -= 1;
+        self.maybeFree();
+    }
+
+    pub fn enterNav(self: *Page) void {
+        self.nav_busy += 1;
+    }
+
+    pub fn leaveNav(self: *Page) void {
+        self.nav_busy -= 1;
+        self.maybeFree();
+    }
+
+    fn maybeFree(self: *Page) void {
+        if (self.queue.dead and !self.queue.dispatching and self.drop_busy == 0 and self.download_busy == 0 and self.nav_busy == 0)
             self.queue.gpa.destroy(self);
-        }
     }
 
     pub fn create(window: *Window, options: window_mod.PageOptions) !*Page {
         if (!wk.load()) return error.WebKitMissing;
+        if ((options.allow_request != null or options.navigation_policy != null) and !wk.has_request_api) {
+            std.log.warn("nanoui: WebKitGTK lacks navigation policy APIs; page with navigation policy is not loaded", .{});
+            return error.Unsupported;
+        }
+        if (options.download != null and !wk.has_download_api) {
+            std.log.warn("nanoui: WebKitGTK lacks download APIs; page with download is not loaded", .{});
+            return error.Unsupported;
+        }
         const app = window.app;
         const gpa = app.gpa;
         const self = try gpa.create(Page);
         errdefer gpa.destroy(self);
 
-        const view = try newView(app);
+        const view = try newView(app, options.private);
+        // Available since WebKitGTK 2.8, before our 2.40 minimum.
+        if (options.transparent) {
+            if (wk.six)
+                wk.v6.webkit_web_view_set_background_color(view, &.{ 0, 0, 0, 0 })
+            else
+                wk.v4x.webkit_web_view_set_background_color(view, &.{ 0, 0, 0, 0 });
+        }
         const manager = wk.api.webkit_web_view_get_user_content_manager(view);
         self.* = .{
             .queue = page.Queue(Window).init(window, options),
             .view = view,
             .manager = manager,
             .drop_session = page_drop.Session.init(options.file_drop),
+            .ipc_tag = .init(app.io),
         };
         self.queue.send = &sendJs;
         self.queue.ctx = self;
 
         wk.api.webkit_settings_set_enable_developer_extras(wk.api.webkit_web_view_get_settings(view), @intFromBool(options.inspectable));
-        const script = wk.api.webkit_user_script_new(page.bridge_js, wk.top_frame, wk.document_start, null, null);
+        const src = try self.ipc_tag.script(gpa, page.bridge_js);
+        defer gpa.free(src);
+        const script = wk.api.webkit_user_script_new(src, wk.top_frame, wk.document_start, null, null);
         defer wk.api.webkit_user_script_unref(script);
         wk.api.webkit_user_content_manager_add_script(manager, script);
         _ = wk.api.webkit_user_content_manager_register_script_message_handler(manager, "nanoui", null);
@@ -75,6 +124,8 @@ pub const Page = struct {
         self.load_changed_signal = gtk.api.g_signal_connect_data(view, "load-changed", @ptrCast(&onLoadChanged), self, null, 0);
         self.load_failed_signal = gtk.api.g_signal_connect_data(view, "load-failed", @ptrCast(&onLoadFailed), self, null, 0);
         self.drop_gtk.attach(self, view);
+        file_drag.attach(self);
+        page_download.connect(self);
 
         if (!options.defer_initial_load) self.load(options.url);
         return self;
@@ -83,6 +134,8 @@ pub const Page = struct {
     pub fn destroy(self: *Page) void {
         self.drop_session.onClose();
         self.drop_gtk.detach();
+        file_drag.detach(self);
+        page_download.close(self);
         if (self.flush_source != 0) _ = gtk.api.g_source_remove(self.flush_source);
         // The manager can outlive the view for a moment: it must not call
         // into a page that is gone.
@@ -92,18 +145,18 @@ pub const Page = struct {
         gtk.api.g_signal_handler_disconnect(self.view, self.load_changed_signal);
         gtk.api.g_signal_handler_disconnect(self.view, self.load_failed_signal);
         gtk.api.g_object_unref(self.view);
-        self.scope.clear(self.queue.gpa);
+        self.scope.deinit(self.queue.gpa);
         self.queue.deinit();
-        // Closed by a call or drop callback it is still answering: `freeClosed` /
-        // `leaveDrop` frees it when unwinding returns.
-        if (self.queue.dispatching or self.drop_busy > 0) return;
+        // Closed by a call, drop, download, or policy callback it is still answering:
+        // `freeClosed`, `leaveDrop`, `leaveDownload`, or `leaveNav` frees it on return.
+        if (self.queue.dispatching or self.drop_busy > 0 or self.download_busy > 0 or self.nav_busy > 0) return;
         self.queue.gpa.destroy(self);
     }
 
     /// After `destroy`, once the call that closed the page has returned
     /// (its flush source is already gone).
     pub fn freeClosed(self: *Page) void {
-        if (self.drop_busy > 0) return;
+        if (self.drop_busy > 0 or self.download_busy > 0 or self.nav_busy > 0) return;
         self.queue.gpa.destroy(self);
     }
 
@@ -117,41 +170,32 @@ pub const Page = struct {
 
     pub fn domReady(self: *Page) void {
         self.queue.domReady();
+        if (self.queue.window.controls) |*controls| controls.sendInsets(self);
         self.queue.sendPageBar();
         if (self.queue.outbox.items.len > 0 and self.queue.schedule())
             self.flush_source = gtk.api.g_timeout_add(0, onFlush, self);
     }
 
-    /// `--app-region: drag`: the window follows the pointer. The press was
-    /// seen by the web process, so where it is comes from the pointer now.
+    /// WebKit identified a drag region. GTK may already have seen motion.
     pub fn startDrag(self: *Page) void {
-        const win = self.queue.window.gtkwindow orelse return;
-        const display = gtk.api.gdk_display_get_default() orelse return;
-        const pointer = gtk.api.gdk_seat_get_pointer(gtk.api.gdk_display_get_default_seat(display)) orelse return;
-        if (gtk.v4) {
-            const surface = gtk.v4api.gtk_native_get_surface(win) orelse return;
-            var x: f64 = 0;
-            var y: f64 = 0;
-            _ = gtk.v4api.gdk_surface_get_device_position(surface, pointer, &x, &y, null);
-            gtk.v4api.gdk_toplevel_begin_move(surface, pointer, 1, x, y, 0);
-        } else {
-            var x: c_int = 0;
-            var y: c_int = 0;
-            gtk.v3.gdk_device_get_position(pointer, null, &x, &y);
-            gtk.v3.gtk_window_begin_move_drag(win, 1, x, y, 0);
-        }
+        const window = self.queue.window;
+        window.drag.request(window);
     }
+
+    pub const fileDragGesture = file_drag.gesture;
+    pub const startFileDrag = file_drag.start;
+    pub const invalidateFileDragGesture = file_drag.invalidate;
 
     /// Points the view at `url`: a path from the assets, or an absolute one.
     pub fn load(self: *Page, url: []const u8) void {
         self.drop_session.onNavigate();
-        self.scope.clear(self.queue.gpa);
-        self.scope_started = false;
+        file_drag.invalidate(self);
         var buf: [2048]u8 = undefined;
         const full = page_request.resolveUrl(&buf, url);
         const gpa = self.queue.gpa;
         const z = gpa.dupeSentinel(u8, full, 0) catch return;
         defer gpa.free(z);
+        self.scope.begin(gpa, full, &.{}) catch return;
         self.queue.setCurrent(url);
         self.queue.dom_ready = false;
         wk.api.webkit_web_view_load_uri(self.view, z);
@@ -180,25 +224,52 @@ pub const Page = struct {
             defer gpa.free(z_val);
             wk.req_api.soup_message_headers_replace(hdrs, z_name, z_val);
         }
+        // As WebKit spells it, which is how its policy decisions will.
+        const spelled = if (wk.req_api.webkit_uri_request_get_uri(uri_req)) |u| std.mem.span(u) else full;
+        try self.scope.begin(gpa, spelled, req.headers);
         self.drop_session.onNavigate();
-        self.scope.set(gpa, full, req.headers);
-        self.scope_started = false;
+        file_drag.invalidate(self);
         self.queue.setCurrent(req.url);
         self.queue.dom_ready = false;
         wk.req_api.webkit_web_view_load_request(self.view, uri_req);
     }
 };
 
-/// A view in the app's one context, its reference ours.
-fn newView(app: *App) !*gtk.Widget {
+/// A view in the app's shared profile, or an isolated ephemeral profile for `private` pages.
+fn newView(app: *App, private: bool) !*gtk.Widget {
     const g = &gtk.api;
-    const context = try contextOf(app);
     const kind = wk.api.webkit_web_view_get_type();
+    if (private) {
+        if (wk.six) {
+            const context = try contextOf(app);
+            const session = wk.v6.webkit_network_session_new_ephemeral() orelse return error.WebViewFailed;
+            defer g.g_object_unref(session);
+            const made = g.g_object_new(kind, "web-context", context, "network-session", session, @as(?[*:0]const u8, null));
+            return g.g_object_ref_sink(made orelse return error.WebViewFailed);
+        }
+        const manager = wk.v4x.webkit_website_data_manager_new_ephemeral() orelse return error.WebViewFailed;
+        defer g.g_object_unref(manager);
+        const context = wk.v4x.webkit_web_context_new_with_website_data_manager(manager) orelse return error.WebViewFailed;
+        defer g.g_object_unref(context);
+        registerScheme(context, app);
+        const made = g.g_object_new(kind, "web-context", context, @as(?[*:0]const u8, null));
+        return g.g_object_ref_sink(made orelse return error.WebViewFailed);
+    }
+    const context = try contextOf(app);
     const made = if (wk.six)
         g.g_object_new(kind, "web-context", context, "network-session", app.web_session.?, @as(?[*:0]const u8, null))
     else
         g.g_object_new(kind, "web-context", context, @as(?[*:0]const u8, null));
     return g.g_object_ref_sink(made orelse return error.WebViewFailed);
+}
+
+fn registerScheme(context: *anyopaque, app: *App) void {
+    wk.api.webkit_web_context_register_uri_scheme(context, "nanoui", onRequest, app, null);
+    // Secure, so pages have what https gives them (crypto.subtle, service
+    // APIs); CORS-enabled, or `<script type=module>` and fetch refuse it.
+    const security = wk.api.webkit_web_context_get_security_manager(context);
+    wk.api.webkit_security_manager_register_uri_scheme_as_secure(security, "nanoui");
+    wk.api.webkit_security_manager_register_uri_scheme_as_cors_enabled(security, "nanoui");
 }
 
 /// The app's context: its profile and its scheme, once. Without a profile
@@ -223,22 +294,17 @@ fn contextOf(app: *App) !*anyopaque {
         cache = try std.fmt.allocPrintSentinel(gpa, "{s}/webkit", .{c}, 0);
     }
     const context = if (wk.six) blk: {
-        app.web_session = if (hidden) wk.v6.webkit_network_session_new_ephemeral() else wk.v6.webkit_network_session_new(data.?, cache.?);
+        app.web_session = (if (hidden) wk.v6.webkit_network_session_new_ephemeral() else wk.v6.webkit_network_session_new(data.?, cache.?)) orelse return error.WebViewFailed;
         break :blk wk.v6.webkit_web_context_new();
     } else blk: {
-        const manager = if (hidden)
+        const manager = (if (hidden)
             wk.v4x.webkit_website_data_manager_new_ephemeral()
         else
-            gtk.api.g_object_new(wk.v4x.webkit_website_data_manager_get_type(), "base-data-directory", data.?.ptr, "base-cache-directory", cache.?.ptr, @as(?[*:0]const u8, null)) orelse return error.WebViewFailed;
+            gtk.api.g_object_new(wk.v4x.webkit_website_data_manager_get_type(), "base-data-directory", data.?.ptr, "base-cache-directory", cache.?.ptr, @as(?[*:0]const u8, null))) orelse return error.WebViewFailed;
         defer gtk.api.g_object_unref(manager);
-        break :blk wk.v4x.webkit_web_context_new_with_website_data_manager(manager);
+        break :blk wk.v4x.webkit_web_context_new_with_website_data_manager(manager) orelse return error.WebViewFailed;
     };
-    wk.api.webkit_web_context_register_uri_scheme(context, "nanoui", onRequest, app, null);
-    // Secure, so pages have what https gives them (crypto.subtle, service
-    // APIs); CORS-enabled, or `<script type=module>` and fetch refuse it.
-    const security = wk.api.webkit_web_context_get_security_manager(context);
-    wk.api.webkit_security_manager_register_uri_scheme_as_secure(security, "nanoui");
-    wk.api.webkit_security_manager_register_uri_scheme_as_cors_enabled(security, "nanoui");
+    registerScheme(context, app);
     app.web_context = context;
     return context;
 }
@@ -261,8 +327,11 @@ fn onMessage(_: *anyopaque, value: *anyopaque, data: ?*anyopaque) callconv(.c) v
     const js_value = if (wk.six) value else wk.v4x.webkit_javascript_result_get_js_value(value);
     const text = wk.api.jsc_value_to_string(js_value) orelse return;
     defer gtk.api.g_free(text);
+    const message = self.ipc_tag.parse(std.mem.span(text));
+    const uri = if (wk.api.webkit_web_view_get_uri(self.view)) |u| std.mem.span(u) else "";
+    const source = if (message.main) page_ipc.documentUrl(message.origin, uri) else "";
     // The page may close its window here: `self` is not used after this.
-    ipc.handleMessage(self.queue.window, std.mem.span(text));
+    ipc.handlePageMessage(self.queue.window, self, message.body, source, message.main);
 }
 
 /// The web process died, by a crash (0) or out of memory (1), and the window
@@ -273,40 +342,116 @@ fn onTerminated(_: *anyopaque, reason: c_int, _: ?*anyopaque) callconv(.c) void 
 
 const GError = extern struct { domain: u32, code: c_int, message: ?[*:0]const u8 };
 
+/// The headers a navigation would send, for `page_scope`.
+const RequestHeaders = struct {
+    list: ?*anyopaque = null,
+
+    pub fn has(self: RequestHeaders, name: []const u8) bool {
+        const list = self.list orelse return false;
+        var buf: [256]u8 = undefined;
+        // One too long to look up is taken to be there: that keeps it in.
+        const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{name}, 0) catch return true;
+        return wk.req_api.soup_message_headers_get_one(list, z) != null;
+    }
+};
+
 fn onDecidePolicy(_: *anyopaque, decision: *anyopaque, decision_type: c_int, data: ?*anyopaque) callconv(.c) c_int {
-    if (decision_type != 0 or !wk.has_request_api) return 0;
+    // 0 = WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION, 1 = NEW_WINDOW_ACTION, 2 = RESPONSE.
     const self: *Page = @ptrCast(@alignCast(data));
-    if (self.queue.dead or self.scope.origin_url == null) return 0;
-    const action = wk.req_api.webkit_navigation_policy_decision_get_navigation_action(decision) orelse return 0;
-    const req = wk.req_api.webkit_navigation_action_get_request(action) orelse return 0;
-    const uri_z = wk.req_api.webkit_uri_request_get_uri(req) orelse return 0;
+    if (decision_type == 2) return page_download.responsePolicy(self, decision);
+    if ((decision_type != 0 and decision_type != 1) or !wk.has_request_api) return 0;
+    self.enterNav();
+    defer self.leaveNav();
+    if (self.queue.dead) {
+        wk.req_api.webkit_policy_decision_ignore(decision);
+        return 1;
+    }
+    const nav_policy = self.queue.options.navigation_policy;
+    const allow = self.queue.options.allow_request;
+    const watching = decision_type == 0 and self.scope.watching();
+    const need_uri = nav_policy != null or allow != null or watching;
+    if (!need_uri) return 0;
+    const action = wk.req_api.webkit_navigation_policy_decision_get_navigation_action(decision) orelse {
+        if (nav_policy != null or allow != null) {
+            wk.req_api.webkit_policy_decision_ignore(decision);
+            return 1;
+        }
+        return 0;
+    };
+    const req = wk.req_api.webkit_navigation_action_get_request(action) orelse {
+        if (nav_policy != null or allow != null) {
+            wk.req_api.webkit_policy_decision_ignore(decision);
+            return 1;
+        }
+        return 0;
+    };
+    const uri_z = wk.req_api.webkit_uri_request_get_uri(req) orelse {
+        if (nav_policy != null or allow != null) {
+            wk.req_api.webkit_policy_decision_ignore(decision);
+            return 1;
+        }
+        return 0;
+    };
     const uri = std.mem.span(uri_z);
-    if (self.scope.allowsHeadersFor(uri)) return 0;
+    const is_redir = wk.req_api.webkit_navigation_action_is_redirect(action) != 0;
+    const headers: RequestHeaders = .{ .list = if (watching) wk.req_api.webkit_uri_request_get_http_headers(req) else null };
+    if (watching) self.scope.deciding(uri, is_redir, headers);
+    if (nav_policy) |policy| {
+        if (!page.ownUrl(uri)) {
+            const verdict = policy.decide(policy.ctx, .{
+                .url = uri,
+                .is_main_frame = decision_type == 0,
+                .is_redirect = is_redir,
+                .is_new_window = decision_type == 1,
+            });
+            if (verdict == .cancel or self.queue.dead) {
+                wk.req_api.webkit_policy_decision_ignore(decision);
+                return 1;
+            }
+        }
+    }
+    if (allow) |allow_cb| {
+        if (!page.ownUrl(uri)) {
+            const ok = allow_cb(self.queue.options.allow_request_ctx, uri);
+            if (!ok or self.queue.dead) {
+                wk.req_api.webkit_policy_decision_ignore(decision);
+                return 1;
+            }
+        }
+    }
+    if (decision_type != 0 or self.queue.dead) return 0;
+    // Asked last: the callbacks above may have loaded something else.
+    const answer = self.scope.verdict(uri, is_redir, headers);
+    if (answer == .allow) return 0;
     const gpa = self.queue.gpa;
     const copy = gpa.dupe(u8, uri) catch uri;
     defer if (copy.ptr != uri.ptr) gpa.free(copy);
     wk.req_api.webkit_policy_decision_ignore(decision);
-    self.scope.clear(gpa);
-    self.load(copy);
+    if (answer == .strip) self.load(copy);
     return 1;
 }
 
 fn onLoadChanged(_: *anyopaque, load_event: c_int, data: ?*anyopaque) callconv(.c) void {
     const self: *Page = @ptrCast(@alignCast(data));
-    if (load_event == 0) {
-        if (self.scope.origin_url != null) self.scope_started = true;
-        return;
-    }
-    if (load_event == 3 and self.scope_started) {
-        self.scope.clear(self.queue.gpa);
-        self.scope_started = false;
+    // 0 = WEBKIT_LOAD_STARTED, 2 = COMMITTED. A scope has no use for FINISHED
+    // (3), which follows a cancelled load's failure too.
+    switch (load_event) {
+        0 => {
+            file_drag.invalidate(self);
+            self.queue.window.drag.cancel();
+            self.scope.started();
+        },
+        2 => self.scope.committed(self.queue.gpa),
+        else => {},
     }
 }
 
 fn onLoadFailed(_: *anyopaque, _: c_int, failing_uri: ?[*:0]const u8, gerr: ?*const GError, data: ?*anyopaque) callconv(.c) c_int {
     const self: *Page = @ptrCast(@alignCast(data));
-    if (gerr) |e| if (e.code == 102 or e.code == 302) return 0;
-    self.scope.clear(self.queue.gpa);
+    // 302: another load took its place. 102: a policy or a download did.
+    const code = if (gerr) |e| e.code else 0;
+    self.scope.failed(self.queue.gpa, code == 302);
+    if (code == 102 or code == 302) return 0;
     if (self.queue.dead) return 0;
     const cb = self.queue.options.on_load_error orelse return 0;
     const url = if (failing_uri) |u| std.mem.span(u) else self.queue.current_url;

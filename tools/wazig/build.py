@@ -183,15 +183,18 @@ def compile_and_run_configurer(
     deps_path = meta_dir / "deps.zig"
     deps_path.write_text(deps_src, encoding="utf-8")
 
-    ver_proc = subprocess.run(
-        make_wazig_cmd(wazig, wasmtime, extra_dirs, ["version"]),
+    # Zig's version and wazig's own: `wazig version` prints only Zig's.
+    env_proc = subprocess.run(
+        make_wazig_cmd(wazig, wasmtime, extra_dirs, ["env"]),
         cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=True,
     )
-    h = hashlib.sha256((ver_proc.stdout.strip() + "\n" + deps_src).encode("utf-8"))
+    versions = "\n".join(re.findall(r'\.(?:wazig_)?version = "[^"]*"', env_proc.stdout))
+    h = hashlib.sha256((versions + "\n" + deps_src).encode("utf-8"))
     for p in (build_root / "build.zig", build_root / "build.zig.zon"):
         if p.exists():
             h.update(p.read_bytes())
-    for sub in ("web", "ios", "android", "wazig"):
+    # Everything build.zig may import: the configurer is one program.
+    for sub in (".", "web", "ios", "android", "wazig", "fixtures"):
         if (sub_dir := REPO_ROOT / "tools" / sub).exists():
             for zp in sorted(sub_dir.glob("*.zig")):
                 h.update(zp.name.encode("utf-8") + zp.read_bytes())
@@ -228,7 +231,8 @@ def compile_and_run_configurer(
             print("+", " ".join(cmd), file=sys.stderr)
         subprocess.run(cmd, cwd=REPO_ROOT, env=env, check=True)
 
-    zig_id = "wazigl" if os.environ.get("WAZIG_LLVM") == "1" else Path(wazig).name
+    # wazig has LLVM too; its own backend is the default here, and faster.
+    zig_id = "wazig-llvm" if os.environ.get("WAZIG_LLVM") == "1" else Path(wazig).name
     run_cmd = [
         wasmtime, "run", "-W", "simd=y,bulk-memory=y", "-S", "inherit-env=y",
         "--dir=.", *(f"--dir={d.as_posix()}" for d in extra_dirs), "--",

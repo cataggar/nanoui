@@ -36,17 +36,20 @@ pub fn vectorGlyphTt(ts: anytype, run_idx: usize, glyph_id: u16) ?slug_store.Ent
 
 pub fn runFontSizeMac(ts: anytype, run_idx: usize, fallback: f32) f32 {
     if (run_idx >= ts.run_fonts.items.len) return fallback;
-    const sz: f32 = @floatCast(cf.CTFontGetSize(ts.run_fonts.items[run_idx]));
+    const sz: f32 = @floatCast(cf.CTFontGetSize(ts.run_fonts.items[run_idx].ref));
     return if (sz > 0) sz else fallback;
 }
 
 pub fn vectorGlyphMac(ts: anytype, run_idx: usize, glyph_id: u16) ?slug_store.Entry {
     if (run_idx >= ts.run_fonts.items.len) return null;
-    const ct_font = ts.run_fonts.items[run_idx];
+    const face = &ts.run_fonts.items[run_idx];
+    // Color glyphs are pictures (`color_glyph_mac.zig`), even where the font has outlines too.
+    if (face.color) return null;
+    const ct_font = face.ref;
     const pt_size = @max(cf.CTFontGetSize(ct_font), 1e-3);
-    const stroke_pt: f32 = if (run_idx < ts.run_strokes.items.len) ts.run_strokes.items[run_idx] else 0;
-    const embolden_em: f32 = stroke_pt / @as(f32, @floatCast(pt_size));
-    const face_key = ensureMacFaceKey(ts, run_idx, ct_font);
+    const embolden_em: f32 = face.stroke / @as(f32, @floatCast(pt_size));
+    if (face.face_key == 0) face.face_key = computeMacFaceKey(ct_font, ts.fonts_seen);
+    const face_key = face.face_key;
     const mat = cf.CTFontGetMatrix(ct_font);
     const key: slug_store.Key = .{
         .face = face_key,
@@ -59,8 +62,6 @@ pub fn vectorGlyphMac(ts: anytype, run_idx: usize, glyph_id: u16) ?slug_store.En
     const inv_pt = 1.0 / pt_size;
     const unscale: cf.CGAffineTransform = .{ .a = inv_pt, .b = 0, .c = 0, .d = inv_pt, .tx = 0, .ty = 0 };
     const path = cf.CTFontCreatePathForGlyph(ct_font, glyph_id, &unscale) orelse {
-        const color_glyphs_trait: u32 = 1 << 13;
-        if ((cf.CTFontGetSymbolicTraits(ct_font) & color_glyphs_trait) != 0) return null;
         return ts.slug.putEmpty(ts.gpa, key) catch null;
     };
     defer cf.CFRelease(path);
@@ -72,23 +73,6 @@ pub fn vectorGlyphMac(ts: anytype, run_idx: usize, glyph_id: u16) ?slug_store.En
     if (embolden_em > 0) curve.embolden(col.itemsMut(), embolden_em);
     const gb = curve.bounds(col.slice()) orelse return ts.slug.putEmpty(ts.gpa, key) catch null;
     return ts.slug.putCurves(ts.gpa, key, col.slice(), gb) catch null;
-}
-
-fn ensureMacFaceKey(ts: anytype, run_idx: usize, ct_font: cf.CTFontRef) u64 {
-    if (run_idx < ts.run_face_keys.items.len and ts.run_face_keys.items[run_idx] != 0) {
-        return ts.run_face_keys.items[run_idx];
-    }
-    const fk = computeMacFaceKey(ct_font, ts.fonts_seen);
-    if (ts.run_face_keys.items.len <= run_idx) {
-        const old_len = ts.run_face_keys.items.len;
-        if (ts.run_face_keys.resize(ts.gpa, run_idx + 1)) |_| {
-            @memset(ts.run_face_keys.items[old_len..], 0);
-            ts.run_face_keys.items[run_idx] = fk;
-        } else |_| {}
-    } else {
-        ts.run_face_keys.items[run_idx] = fk;
-    }
-    return fk;
 }
 
 fn computeMacFaceKey(ct_font: cf.CTFontRef, fonts_seen: u64) u64 {

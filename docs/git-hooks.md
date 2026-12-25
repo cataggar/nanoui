@@ -1,7 +1,8 @@
 # Git hooks
 
 Install the repository's native Git hooks with Git 2.31+, a POSIX shell and
-tar (Git Bash on Windows provides both), and Zig 0.17.0:
+tar (Git Bash on Windows provides both), and Zig 0.17.0 or 0.17.1 (or
+wazig v1.0.0-beta.2 as `zig`):
 
 ```sh
 sh tools/install-hooks.sh

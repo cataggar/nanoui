@@ -1,7 +1,10 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
+import { checkGalleryKeyboard } from './gallery_keyboard.mjs';
+import { checkSemantics } from './semantics_browser.mjs';
+import { checkWorker } from './worker_browser.mjs';
 import { serve } from './serve.mjs';
-import { chromiumOptions } from './browser_options.mjs';
+import { chromiumOptions, forceCpu } from './browser_options.mjs';
 import { runWebGL2AndInputSuite } from './browser_input.mjs';
 import { runImageCacheSuite } from './browser_images.mjs';
 import { runRpcSuite } from './browser_rpc.mjs';
@@ -97,35 +100,7 @@ try {
   await page.waitForTimeout(300);
   {const result=await compare();assert.ok(result.mean<0.05);}
   await page.evaluate(()=>{const r=window.nanoui;r.destroy();r.device.destroy();});
-  await page.evaluate(async () => {
-    const old=document.querySelector('canvas');old.remove();
-    const canvas=document.createElement('canvas');canvas.style.width='420px';canvas.style.height='300px';document.body.append(canvas);
-    const worker=new Worker('./worker.js',{type:'module'});
-    let seq=0; const pending=new Map();
-    worker.onmessage=({data})=>{ if(data.error)throw Error(data.error); const f=pending.get(data.id??'ready');if(f){pending.delete(data.id??'ready');f(data);} };
-    const ready=new Promise(resolve=>pending.set('ready',resolve));
-    const offscreen=canvas.transferControlToOffscreen();
-    worker.postMessage({canvas:offscreen,width:840,height:600,scale:2},[offscreen]);await ready;
-    window.workerProbe={worker,info:()=>new Promise(resolve=>{const id=++seq;pending.set(id,resolve);worker.postMessage({info:id});})};
-  });
-  await page.waitForTimeout(400);
-  const workerBefore=await page.evaluate(()=>window.workerProbe.info());
-  assert.equal(workerBefore.value,0);
-  await page.evaluate(async () => {
-    window.workerProbe.worker.postMessage({pointer:[0,207,185]});
-    window.workerProbe.worker.postMessage({pointer:[1,207,185]});
-    window.workerProbe.worker.postMessage({pointer:[2,207,185]});
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline) {
-      if ((await window.workerProbe.info()).value === 1) break;
-      await new Promise(r => setTimeout(r, 40));
-    }
-  });
-  await page.waitForTimeout(800);
-  const workerAfter=await page.evaluate(()=>window.workerProbe.info());assert.equal(workerAfter.value,1);
-  await page.waitForTimeout(1000);
-  assert.equal((await page.evaluate(()=>window.workerProbe.info())).callbacks,workerAfter.callbacks);
-  await page.evaluate(()=>window.workerProbe.worker.postMessage({destroy:true}));
+  await checkWorker(context, host.url, errors);
   const scaleOne=await browser.newContext({viewport:{width:420,height:300},deviceScaleFactor:1});
   const low=await scaleOne.newPage();low.on('pageerror',e=>errors.push(e.message));
   await low.goto(host.url+'/index.html');
@@ -136,9 +111,244 @@ try {
   });
   assert.deepEqual(dimensions,[420,300]);
   await low.evaluate(()=>window.nanoui.destroy());await scaleOne.close();
+  const gallery = await context.newPage();
+  gallery.on('pageerror', e => errors.push(e.message));
+  await checkGalleryKeyboard(gallery, host.url);
+  await gallery.close();
+  const unavailable = await context.newPage();
+  await unavailable.addInitScript(forceCpu);
+  await unavailable.goto(host.url + '/counter.html');
+  await unavailable.waitForFunction(() => window.nanoui?.exports.nanoui_web_frames() > 0);
+  assert.equal(await unavailable.evaluate(() => window.nanoui.gpu === null), true);
+  await unavailable.close();
+  // Canvas 2D renders at most at scale 2, even on a DPR 3 phone.
+  const dense = await browser.newContext({ viewport: { width: 420, height: 300 }, deviceScaleFactor: 3 });
+  const densePage = await dense.newPage();
+  await densePage.addInitScript(forceCpu);
+  await densePage.goto(host.url + '/counter.html');
+  await densePage.waitForFunction(() => window.nanoui?.exports.nanoui_web_frames() > 0);
+  assert.deepEqual(await densePage.evaluate(() => [window.nanoui.canvas.width, window.nanoui.canvas.height]), [840, 600]);
+  await densePage.mouse.click(207, 185);
+  await densePage.waitForFunction(() => window.nanoui.exports.counter_value() === 1n);
+  await dense.close();
+  const failover = await context.newPage();
+  failover.on('pageerror', e => errors.push(e.message));
+  await failover.goto(host.url + '/counter.html');
+  await failover.waitForFunction(() => window.nanoui?.gpu?.stats.frames > 0);
+  await failover.mouse.click(207,185);
+  await failover.waitForFunction(() => window.nanoui.exports.counter_value() === 1n);
+  await failover.evaluate(() => {
+    const runtime = window.nanoui;
+    const { canvas, gpu } = runtime;
+    canvas.focus();
+    window.beforeFailover = { runtime, canvas, gpu, frames: runtime.exports.nanoui_web_frames() };
+    navigator.gpu.requestAdapter = async () => null;
+    const getContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function(type, ...args) {
+      return type === 'webgl2' ? null : getContext.call(this, type, ...args);
+    };
+    runtime.host.debugLoseDevice();
+  });
+  await failover.waitForFunction(() => !window.nanoui.gpu &&
+    window.nanoui.exports.nanoui_web_frames() > window.beforeFailover.frames);
+  await failover.evaluate(() => {
+    const { runtime, canvas, gpu } = window.beforeFailover;
+    if (window.nanoui !== runtime || runtime.device !== undefined || gpu.objects.size !== 0 ||
+        gpu.imports.device_generation() !== 0 || canvas.isConnected || document.activeElement !== runtime.canvas)
+      throw new Error('Failover did not retain the runtime and focus or retire the lost device');
+    if (runtime.exports.counter_value() !== 1n) throw new Error('Counter state was lost');
+    const pixels = runtime.canvas.getContext('2d').getImageData(0, 0, 840, 600).data;
+    if (!pixels.some((value, i) => i % 4 === 0 && value !== pixels[0]))
+      throw new Error('No visible Canvas 2D content');
+  });
+  await failover.mouse.click(207,185);
+  await failover.waitForFunction(() => window.nanoui.exports.counter_value() === 2n);
+  await failover.setViewportSize({ width: 360, height: 240 });
+  await failover.waitForFunction(() => window.nanoui.canvas.width === 720 && window.nanoui.canvas.height === 480);
+  await failover.waitForFunction(async () => {
+    const before = window.nanoui.host.stats.callbacks;
+    await new Promise(resolve => setTimeout(resolve, 300));
+    return window.nanoui.host.stats.callbacks === before;
+  });
+  await failover.evaluate(() => window.nanoui.destroy());
+  await failover.close();
+
+  const composing = await context.newPage();
+  composing.on('pageerror', e => errors.push(e.message));
+  await composing.goto(host.url + '/gallery.html');
+  await composing.waitForFunction(() => window.nanoui?.gpu?.stats.frames > 0);
+  await composing.locator('canvas').focus();
+  await composing.keyboard.press('Control+k');
+  await composing.waitForFunction(() => document.activeElement.tagName === 'TEXTAREA');
+  const ime = await composing.context().newCDPSession(composing);
+  await ime.send('Input.imeSetComposition', { text: 'も', selectionStart: 1, selectionEnd: 1 });
+  await composing.evaluate(async () => {
+    window.composingEditor = document.activeElement;
+    if (window.composingEditor.style.opacity !== '1') throw new Error('Composition did not start');
+    const adapter = await navigator.gpu.requestAdapter();
+    const replacement = await adapter.requestDevice();
+    replacement.destroy();
+    // Stall recovery until the pending input has committed.
+    navigator.gpu.requestAdapter = () => new Promise(resolve => {
+      window.failRecovery = () => resolve({ features: adapter.features, requestDevice: async () => replacement });
+    });
+    const getContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function(type, ...args) {
+      return type === 'webgl2' ? null : getContext.call(this, type, ...args);
+    };
+    window.nanoui.host.debugLoseDevice();
+  });
+  await composing.waitForFunction(() => !!window.failRecovery);
+  await ime.send('Input.insertText', { text: '日本' });
+  await composing.evaluate(() => window.failRecovery());
+  await composing.waitForFunction(() => !window.nanoui.gpu &&
+    window.nanoui.exports.gallery_palette_query_bytes() === 6);
+  assert.equal(await composing.evaluate(() => document.activeElement === window.composingEditor), true);
+  await composing.keyboard.press('Escape');
+  await composing.waitForFunction(() => window.nanoui.exports.gallery_palette_query_bytes() === -1 &&
+    document.activeElement === window.nanoui.canvas);
+  await composing.evaluate(() => window.nanoui.destroy());
+  await composing.close();
+
+  await checkSemantics(browser, host.url, errors);
+  const closing = await context.newPage();
+  closing.on('pageerror', e => errors.push(e.message));
+  await closing.goto(host.url + '/counter.html');
+  await closing.waitForFunction(() => window.nanoui?.gpu?.stats.frames > 0);
+  await closing.evaluate(async () => {
+    const runtime = window.nanoui;
+    const adapter = await navigator.gpu.requestAdapter();
+    const device = await adapter.requestDevice();
+    navigator.gpu.requestAdapter = () => new Promise(resolve => {
+      window.completeRecovery = async () => {
+        resolve({ features: adapter.features, requestDevice: async () => device });
+        return device.lost;
+      };
+    });
+    runtime.host.debugLoseDevice();
+  });
+  await closing.waitForFunction(() => !!window.completeRecovery);
+  await closing.evaluate(() => {
+    const runtime = window.nanoui;
+    window.closingCanvas = runtime.canvas;
+    runtime.destroy();
+    window.completeRecovery().then(info => { window.lateDeviceReason = info.reason; });
+  });
+  await closing.waitForFunction(() => window.lateDeviceReason === 'destroyed', undefined, { timeout: 5000 });
+  assert.equal(await closing.evaluate(() => window.nanoui.canvas === window.closingCanvas &&
+    window.nanoui.exports.nanoui_web_frames() === 0), true);
+  await closing.close();
+  // The surface follows the browser's color scheme, live.
+  for (const cpu of [false, true]) {
+    const scheme = await browser.newContext({ viewport: { width: 420, height: 300 }, colorScheme: 'dark' });
+    const themed = await scheme.newPage();
+    themed.on('pageerror', e => errors.push(e.message));
+    if (cpu) await themed.addInitScript(forceCpu);
+    await themed.goto(host.url + '/counter.html');
+    await themed.waitForFunction(() => window.nanoui?.exports.nanoui_web_frames() > 0);
+    const corner = async () => {
+      const png = await themed.locator('canvas').screenshot();
+      return themed.evaluate(async data => {
+        const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
+        const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+        const scratch = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d');
+        scratch.drawImage(bitmap, 0, 0);
+        return Array.from(scratch.getImageData(4, 4, 1, 1).data.slice(0, 3));
+      }, png.toString('base64'));
+    };
+    // Polls the drawn pixel rather than waiting a fixed time for the frame.
+    const cornerBecomes = async (want, message, tolerance = 0) => {
+      let got;
+      for (const end = Date.now() + 5000; Date.now() < end; await themed.waitForTimeout(25)) {
+        got = await corner();
+        if (got.every((v, i) => Math.abs(v - want[i]) <= tolerance)) return;
+      }
+      assert.deepEqual(got, want, message);
+    };
+    await cornerBecomes([0x1c, 0x1c, 0x1e], 'dark scheme background');
+    await themed.waitForFunction(() => document.documentElement.style.colorScheme === 'dark');
+    assert.equal(await themed.evaluate(() => getComputedStyle(document.body).backgroundColor), 'rgb(28, 28, 30)');
+    await themed.emulateMedia({ colorScheme: 'light' });
+    await cornerBecomes([0xf5, 0xf5, 0xf7], 'light scheme background after a live change');
+    await themed.waitForFunction(() => document.documentElement.style.colorScheme === 'light');
+    assert.equal(await themed.evaluate(() => getComputedStyle(document.body).backgroundColor), 'rgb(245, 245, 247)');
+    await themed.evaluate(() => document.documentElement.style.setProperty('color-scheme', 'light dark', 'important'));
+    await themed.emulateMedia({ colorScheme: 'dark' });
+    await cornerBecomes([0x1c, 0x1c, 0x1e], 'host still follows a second live change');
+    await themed.waitForFunction(() => document.documentElement.style.colorScheme === 'dark');
+    await themed.evaluate(() => window.nanoui.destroy());
+    assert.equal(await themed.evaluate(() => document.documentElement.style.colorScheme), 'light dark');
+    assert.equal(await themed.evaluate(() => document.documentElement.style.getPropertyPriority('color-scheme')), 'important');
+    assert.equal(await themed.evaluate(() => document.documentElement.style.getPropertyValue('--nanoui-background')), '');
+    await themed.emulateMedia({ colorScheme: 'dark' });
+    await themed.goto(host.url + '/appearance-probe.html');
+    await themed.waitForFunction(() => window.nanoui?.exports.nanoui_web_frames() > 1 ||
+      window.nanoui?.host.stats.callbacks > 1 || document.documentElement.style.colorScheme === 'light');
+    await cornerBecomes([0x22, 0x44, 0x66], 'fixed light wins over dark view and browser');
+    assert.equal(await themed.evaluate(() => getComputedStyle(document.body).backgroundColor), 'rgb(34, 68, 102)');
+    assert.equal(await themed.evaluate(() => document.documentElement.style.colorScheme), 'light');
+    await themed.evaluate(() => {
+      window.nanoui.exports.appearance_translucent();
+      window.nanoui.requestFrame();
+    });
+    await themed.waitForFunction(() => getComputedStyle(document.body).backgroundColor !== 'rgb(34, 68, 102)');
+    assert.equal(await themed.evaluate(() => getComputedStyle(document.body).backgroundColor), 'rgb(123, 123, 124)');
+    await cornerBecomes([123, 123, 124], 'translucent root blends to the shell color', 1);
+    if (cpu) await themed.evaluate(async () => {
+      const { start } = await import('./nanoui.js');
+      const canvas = document.createElement('canvas');
+      document.body.append(canvas);
+      try {
+        await start({ canvas, url: './counter.wasm', cpu: true, themeRoot: document.documentElement });
+        throw new Error('Second host unexpectedly acquired an active theme root');
+      } catch (error) {
+        if (!error.message.includes('themeRoot already belongs')) throw error;
+      }
+      document.documentElement.style.setProperty('color-scheme', 'dark', 'important');
+      window.nanoui.destroy();
+      if (document.documentElement.style.getPropertyValue('color-scheme') !== 'dark')
+        throw new Error('Teardown overwrote the embedder’s updated color scheme');
+      const next = await start({ canvas, url: './counter.wasm', cpu: true, themeRoot: document.documentElement });
+      next.destroy();
+    });
+    await scheme.close();
+  }
+  // Characters no bundled font has are drawn with the browser's fonts.
+  const glyphs = await browser.newPage({ viewport: { width: 1200, height: 900 } });
+  glyphs.on('pageerror', e => errors.push(e.message));
+  await glyphs.addInitScript(() => {
+    window.measuredGlyphClusters = [];
+    const proto = OffscreenCanvasRenderingContext2D.prototype;
+    const measureText = proto.measureText;
+    proto.measureText = function(text) {
+      if (text.includes('\u20e3')) window.measuredGlyphClusters.push(text);
+      return measureText.call(this, text);
+    };
+  });
+  await glyphs.goto(host.url + '/index.html?app=gallery');
+  await glyphs.waitForFunction(() => window.nanoui?.exports.nanoui_web_frames() > 0);
+  await glyphs.mouse.click(88, 160); // Typography: 日本語, emoji clusters
+  await glyphs.waitForFunction(() => window.nanoui.host.stats.fallbackGlyphs >= 4);
+  assert.ok(await glyphs.evaluate(() => window.measuredGlyphClusters.includes('1️⃣')));
+  await glyphs.close();
+  // Without OffscreenCanvas they stay boxes, and the frame still finishes.
+  const bare = await browser.newPage({ viewport: { width: 1200, height: 900 } });
+  bare.on('pageerror', e => errors.push(e.message));
+  await bare.addInitScript(() => {
+    delete globalThis.OffscreenCanvas;
+    window.bareErrors = [];
+    addEventListener('error', e => window.bareErrors.push(e.message));
+  });
+  await bare.goto(host.url + '/index.html?app=gallery');
+  await bare.waitForFunction(() => window.nanoui?.exports.nanoui_web_frames() > 0);
+  const bareFrames = await bare.evaluate(() => window.nanoui.exports.nanoui_web_frames());
+  await bare.mouse.click(88, 160);
+  await bare.waitForFunction(n => window.bareErrors.length > 0 || window.nanoui.exports.nanoui_web_frames() > n + 1, bareFrames);
+  assert.deepEqual(await bare.evaluate(() => [window.bareErrors, window.nanoui.host.stats.fallbackGlyphs]), [[], undefined]);
+  await bare.close();
   assert.deepEqual(errors,[]);
   await runWebGL2AndInputSuite(browser, host.url, comparePage);
   await runImageCacheSuite(browser, host.url);
   await runRpcSuite(browser, host.url, comparePage);
-  console.log('PASS WebGPU + WebGL2 fallback, Worker, keyboard, EditContext/textarea IME, clipboard, ImageCache, and RPC');
+  console.log('PASS WebGPU, WebGL2, Canvas 2D, Worker, input, semantics, images, RPC, recovery, themes, and browser glyphs');
 } finally { await browser.close(); await host.close(); }

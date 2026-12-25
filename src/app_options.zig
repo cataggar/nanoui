@@ -5,6 +5,8 @@ pub const Activation = enum { regular, accessory };
 
 pub const Options = struct {
     name: []const u8 = "nanoui",
+    /// Allow the macOS runtime to install Zig's debug signal handlers.
+    runtime_segfault_handler: bool = true,
     /// Quit when the last window closes.
     quit_on_last_window_closed: bool = true,
     /// Given to the hooks below.
@@ -35,6 +37,10 @@ pub const Options = struct {
     on_wake: ?*const fn (ctx: ?*anyopaque) void = null,
     /// What the About panel (the menu's `.about` role, `showAbout`) shows.
     about: extras.About = .{},
+    /// Settings… (⌘,), the menu's `.settings` role, calls this. Set, the
+    /// app menu has it after About; null, the app menu has none, and a
+    /// `.settings` item the menu bar names without a click is disabled.
+    on_settings: ?*const fn (ctx: ?*anyopaque) void = null,
     /// `.accessory`: a menu bar app (a tray, `LSUIElement`), with no Dock
     /// icon and no menu bar of its own, which can still show windows: it
     /// does not come forward at launch, and a window it shows comes

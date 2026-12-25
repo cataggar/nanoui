@@ -54,17 +54,18 @@ float3 glass_tone(float3 c, float4 tone) {
 
 Pixel glass_ps(Varyings v) {
     float clip_cover = clip_coverage(v);
-    // The pane's edge, antialiased as a quad's.
+    // The pane's edge, antialiased as a quad's (continuous squircle by default).
     float2 hp = v.i_rect.zw * 0.5;
-    float2 da = rounded_box_aa(v.v_local - hp, hp, min(v.i_misc.x, min(hp.x, hp.y)));
-    float coverage = (1.0 - smoothstep(-da.y, da.y, da.x)) * clip_cover * v.i_uv.z;
+    float gr_abs = min(abs(v.i_misc.x), min(hp.x, hp.y));
+    float2 da = corner_sdf_aa(v.v_local - hp, hp, v.i_misc.x < 0.0 ? -gr_abs : gr_abs);
+    float coverage = (1.0 - smoothstep(-da.y, da.y, da.x)) * clip_cover * v.i_uv.z * v.v_pulse_alpha;
 
     // The optics, in the frame's pixels.
     float s = scale;
     float2 p = v.v_world * s;
     float2 h = hp * s;
     float2 q = p - v.i_rect.xy * s - h;
-    float rr = min(v.i_misc.x * s, min(h.x, h.y));
+    float rr = min(abs(v.i_misc.x) * s, min(h.x, h.y));
     float t = max(-rounded_box(q, h, rr), 0.0);
     float bezel = v.i_uv.x * s;
     bool sidebar = v.i_uv.x < 0.0;

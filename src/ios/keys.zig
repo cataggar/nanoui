@@ -24,6 +24,9 @@ pub const State = struct {
     input: ?objc.Object = null,
     /// The text field the keyboard was brought up for (0: none).
     keyboard_for: u64 = 0,
+    /// Whether that field was a password: a change brings up the keyboard's
+    /// secure traits again, as a field showing or hiding its password does.
+    keyboard_password: bool = false,
     /// The keyboard's height when the caret was last scrolled above it.
     revealed_over: f32 = 0,
     ops: std.ArrayList(ctx_mod.TextOp) = .empty,
@@ -117,7 +120,8 @@ pub fn syncFocus(s: *Surface) void {
     textinput.afterFrame(s);
     reveal(s);
     const want: u64 = if (s.ctx.focused_text) |f| f.id else 0;
-    if (want == s.keys.keyboard_for) return;
+    if (want == s.keys.keyboard_for and s.keys.keyboard_password == s.ctx.focused_password) return;
+    s.keys.keyboard_password = s.ctx.focused_password;
     const was = s.keys.keyboard_for;
     s.keys.keyboard_for = want;
     const v = s.keys.input orelse return;
@@ -147,16 +151,7 @@ pub fn pushOp(s: *Surface, op: ctx_mod.TextOp) void {
 }
 
 fn push(s: *Surface, op: ctx_mod.TextOp) void {
-    const st = &s.keys;
-    st.ops.append(s.gpa, op) catch return;
-    s.ctx.input.ops = st.ops.items;
-    st.text.editing = true;
-    s.frame();
-    if (s.dead) return;
-    st.text.editing = false;
-    s.ctx.input.ops = &.{};
-    st.ops.clearRetainingCapacity();
-    _ = st.arena.reset(.retain_capacity);
+    textinput.apply(s, &.{op});
 }
 
 fn dupe(s: *Surface, str: []const u8) []const u8 {
@@ -214,6 +209,7 @@ fn keyOf(code: objc.NSInteger) ?Key {
     return switch (code) {
         0x2A => .backspace,
         0x4C => .delete,
+        0x49 => .insert,
         0x50 => .left,
         0x4F => .right,
         0x51 => .down,
@@ -365,13 +361,16 @@ fn handle(s: *Surface, key: objc.Object) bool {
         .tab => ui.Shortcut.tab,
         .escape => ui.Shortcut.escape,
         .enter => ui.Shortcut.enter,
+        .page_up => ui.Shortcut.page_up,
+        .page_down => ui.Shortcut.page_down,
         else => 0,
     } else firstChar(objc.fromNSString(objc.msg(?objc.Object, key, "charactersIgnoringModifiers", .{})));
     // As on the Mac: combinations, and the keys that move between things.
-    const moves = base == ui.Shortcut.up or base == ui.Shortcut.down or base == ui.Shortcut.tab or base == ui.Shortcut.escape;
+    const moves = base == ui.Shortcut.up or base == ui.Shortcut.down or base == ui.Shortcut.page_up or base == ui.Shortcut.page_down or base == ui.Shortcut.tab or base == ui.Shortcut.escape;
     if (base != 0 and (in.cmd or in.ctrl or (in.alt and !focused) or moves)) {
         const sc: ui.Shortcut = .{ .key = base, .cmd = in.cmd, .ctrl = in.ctrl, .alt = in.alt, .shift = in.shift };
-        if (s.window.app.accelerator(sc)) return true;
+        @import("scenes.zig").noteActive(s.window);
+        if (s.window.app.acceleratorFor(s.window, sc)) return true;
         s.ctx.shortcut_taken = false;
         in.shortcut = sc;
         s.frame();
@@ -381,6 +380,10 @@ fn handle(s: *Surface, key: objc.Object) bool {
         if (in.cmd and editShortcut(s, base)) return true;
     }
     if (focused) {
+        if (@import("../ui/apple_key_commands.zig").textCommand(special, base, in.cmd, in.ctrl, in.alt, in.shift)) |cmd| {
+            push(s, .{ .command = cmd });
+            return true;
+        }
         // Typed text, Return, Delete and Tab come as the field's text
         // (UIKeyInput); the keys that move the caret come here.
         const k = special orelse return false;

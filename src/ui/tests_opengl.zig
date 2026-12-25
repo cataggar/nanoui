@@ -173,4 +173,17 @@ fn scenes(es: bool) !void {
         t.settle(1);
         try compare(&t, .{ .mean = 0.05, .worst = 16, .off_in = 1000 }, es);
     }
+    {
+        var s: @import("tests_spin_pulse.zig").SpinPulse = .{};
+        var t: ui.Tester = undefined;
+        try t.init(gpa, .init(&s, @import("tests_spin_pulse.zig").SpinPulse.view), .{ .width = 120, .height = 60, .scale = 1 });
+        defer t.deinit();
+        // Turned by a 3-4-5 triangle's angle, where every pixel's middle is a
+        // tenth of a pixel or more from the bar's edges. A driver may place
+        // corners to only a sixteenth (OpenGL ES's least, as the Android
+        // emulator's does): one nearer falls to either side.
+        t.time = @floatCast(std.math.atan2(@as(f64, 3), 4) / std.math.pi);
+        t.frame();
+        try compare(&t, .{ .mean = 0.1, .worst = 24, .off_in = 500 }, es);
+    }
 }

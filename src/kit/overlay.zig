@@ -1,11 +1,10 @@
 //! What opens over the page, on a layer: tooltips after the pointer rests
-//! on something, popovers anchored to what opened them (placed where they
-//! fit, closed by Escape or a click elsewhere), and menus made of them.
-//! Each comes and goes with `ui.motion` presence.
+//! on something, and popovers anchored to what opened them (placed where
+//! they fit, closed by Escape or a click elsewhere). Menus are in
+//! `menu.zig`, made of these. Each comes and goes with `ui.motion` presence.
 const std = @import("std");
 const ui = @import("../ui/ui.zig");
 const popover_mod = @import("../ui/popover.zig");
-const menu_popup = @import("../ui/menu_popup.zig");
 const kit = @import("kit.zig");
 const motion = ui.motion;
 
@@ -98,115 +97,6 @@ pub fn popover(c: *ui.Context, id: []const u8, open: *bool, anchor: ?ui.Rect, op
         .margin = 6,
     });
     return .{ .div = d.motion(f) };
-}
-
-pub const MenuItem = struct {
-    label: []const u8 = "",
-    icon: []const u8 = "",
-    /// A shortcut's text, shown at the right ("⌘C").
-    shortcut: []const u8 = "",
-    danger: bool = false,
-    disabled: bool = false,
-    /// A checkmark when true; room for one when false.
-    checked: ?bool = null,
-    /// A line between groups (the rest is ignored).
-    separator: bool = false,
-};
-
-const KitMenuState = struct {
-    hot: i16 = -1,
-    was_open: bool = false,
-};
-
-/// A menu by `anchor` while `open.*`; the index of the item chosen (and
-/// then it closes).
-pub fn menu(c: *ui.Context, id: []const u8, open: *bool, anchor: ?ui.Rect, items: []const MenuItem, opts: struct { placement: Placement = .bottom_start, width: f32 = 220, glass: bool = false }) ?usize {
-    const t = kit.tokens(c);
-    const saved_key = c.next_key;
-    c.next_key = id;
-    const st = c.state(KitMenuState, c.print("kit:menu:{s}", .{id}));
-    c.next_key = saved_key;
-    const p = popover(c, id, open, anchor, .{ .placement = opts.placement, .width = opts.width, .padding = if (opts.glass) 7 else 5, .glass = opts.glass }) orelse {
-        st.was_open = false;
-        st.hot = -1;
-        return null;
-    };
-    defer p.end();
-    const live = open.*;
-    if (live and !st.was_open) {
-        st.was_open = true;
-        st.hot = -1;
-    } else if (!live) {
-        st.was_open = false;
-        st.hot = -1;
-    }
-    const enabled = c.alloc().alloc(bool, items.len) catch @panic("OOM");
-    for (items, 0..) |it, i| {
-        enabled[i] = !it.separator and !it.disabled;
-    }
-    var nav_activate: ?usize = null;
-    if (live) {
-        const nav = menu_popup.stepMenuKeyboard(c, st.hot, enabled);
-        st.hot = @intCast(nav.index);
-        if (nav.moved) {
-            c.keyboard_modality = true;
-            c.changed = true;
-        }
-        if (nav.activate and nav.index >= 0) nav_activate = @intCast(nav.index);
-        if (!c.keyboard_modality) st.hot = -1;
-    }
-    var chosen: ?usize = null;
-    const checks = for (items) |it| {
-        if (it.checked != null) break true;
-    } else false;
-    for (items, 0..) |it, i| {
-        ui.key(c, c.print("mi-{d}", .{i}));
-        if (it.separator) {
-            const s = ui.div(c).wFull().py(4);
-            defer s.end();
-            _ = c.leaf(.{ .width = .fill, .height = .{ .px = 1 }, .background = t.border }, .none, null);
-            continue;
-        }
-        const row = ui.div(c).row().wFull().gap(8).px(8).h(30).itemsCenter().rounded(t.radius - 2).control();
-        const ix: ui.Interaction = if (live) blk: {
-            const inter = row.interaction();
-            c.addA11y(row.index, .button, it.label, it.shortcut, it.checked orelse false, !it.disabled);
-            break :blk inter;
-        } else .{
-            .id = c.node(row.index).id,
-            .rect = null,
-            .hovered = false,
-            .pressed = false,
-            .clicked = false,
-            .focused = false,
-        };
-        if (live and !it.disabled and !c.keyboard_modality and ix.hovered) st.hot = @intCast(i);
-        const is_hot = live and !it.disabled and (st.hot == @as(i16, @intCast(i)) or (!c.keyboard_modality and ix.hovered));
-        if (is_hot) c.node(row.index).style.background = if (it.danger) t.danger.alpha(0.12) else t.surface_hover;
-        if (it.disabled) c.node(row.index).style.opacity = 0.45;
-        defer row.end();
-        const fg = if (it.danger) t.danger else t.foreground;
-        if (checks) {
-            const box = ui.div(c).w(14).center();
-            defer box.end();
-            if (it.checked orelse false) ui.icon(c, "checkmark", .{ .size = 11, .weight = .semibold, .color = fg });
-        }
-        if (it.icon.len > 0) ui.icon(c, it.icon, .{ .size = 13, .frame = 16, .color = if (it.danger) t.danger else t.muted });
-        ui.text(c, it.label, .{ .size = 13, .color = fg });
-        ui.spacer(c);
-        if (it.shortcut.len > 0) ui.text(c, it.shortcut, .{ .size = 11.5, .color = t.muted });
-        if (live and !it.disabled and (ix.clicked or nav_activate == i)) chosen = i;
-    }
-    if (st.hot >= @as(i16, @intCast(items.len)) or (st.hot >= 0 and !enabled[@intCast(st.hot)])) {
-        st.hot = -1;
-    }
-    if (chosen != null) {
-        open.* = false;
-        st.was_open = false;
-        st.hot = -1;
-        c.changed = true;
-    }
-    return chosen;
 }
 
 test "a panel goes where it fits" {

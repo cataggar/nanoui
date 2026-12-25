@@ -54,7 +54,7 @@ vertex VOut vs(uint vid [[vertex_id]], uint iid [[instance_id]],
         v *= 24.0 / vlen;
         vlen = 24.0;
     }
-    bool has_blur = (vlen > 0.5) && (i.kind == 0.0 || i.kind == 1.0 || i.kind == 3.0);
+    bool has_blur = (vlen > 0.5) && (i.kind == 0.0 || i.kind == 1.0 || i.kind == 3.0 || i.kind == 13.0 || i.kind == 14.0);
     float2 grow2 = float2(grow) + (has_blur ? abs(v) * 0.5 : float2(0.0));
     float2 p_unrot = i.rect.xy - grow2 + corner * (i.rect.zw + 2.0 * grow2);
     float2 p = p_unrot;
@@ -351,7 +351,7 @@ fragment float4 fs(VOut in [[stage_in]],
     float2 duv_dy = dfdy(in.uv);
     Instance i = instances[in.inst];
     float clip_cover = clip_coverage(in, i);
-    if (i.kind == 13.0) {
+    if (i.kind == 14.0) {
         uint blob = uint(i.border_color.x + 0.5) | (uint(i.border_color.y + 0.5) << 16u);
         float2 ems_per_pixel = float2(length(float2(duv_dx.x, duv_dy.x)), length(float2(duv_dx.y, duv_dy.y)));
         float a = slug_coverage(slug_tex, blob, in.uv, ems_per_pixel) * i.color.a;
@@ -375,6 +375,24 @@ static float4 shade(VOut in, Instance i, texture2d<float> atlas, texture2d<float
     }
 
     bool blur = length(in.vel) > 0.5;
+    if (i.kind == 13.0) {
+        constexpr sampler s(filter::linear, address::clamp_to_edge);
+        float4 px = float4(0.0);
+        if (blur) {
+            float2 duv = in.vel / max(i.rect.zw, float2(1e-4)) * (i.uv.zw - i.uv.xy);
+            for (int k = 0; k < 5; k++) {
+                float2 uvk = in.uv - duv * (float(k) * 0.25 - 0.5);
+                if (uvk.x >= i.uv.x && uvk.x <= i.uv.z && uvk.y >= i.uv.y && uvk.y <= i.uv.w) {
+                    px += images.sample(s, uvk);
+                }
+            }
+            px *= 0.2;
+        } else {
+            px = images.sample(s, in.uv);
+        }
+        if (i.border_width > 0.0) px *= clamp((i.radius - in.world.x) / i.border_width, 0.0, 1.0);
+        return px * i.color.a;
+    }
     if (i.kind == 1.0) {
         constexpr sampler s(filter::linear, address::clamp_to_edge);
         float a = 0.0;
@@ -427,7 +445,8 @@ static float4 shade(VOut in, Instance i, texture2d<float> atlas, texture2d<float
         return px * (coverage * i.color.a);
     }
     if (i.kind == 8.0) {
-        constexpr sampler s(filter::linear, address::clamp_to_edge);
+        // An app's mipmapped texture shown smaller than it is reads its mips.
+        constexpr sampler s(filter::linear, mip_filter::linear, address::clamp_to_edge);
         float coverage = 1.0 - smoothstep(-aa, aa, d);
         return frame.sample(s, in.uv) * (coverage * i.color.a);
     }
@@ -486,7 +505,7 @@ fragment float4 fs_plane(VOut in [[stage_in]],
     Instance i = instances[in.inst];
     float cover = clip_coverage(in, i) * in.pulse_alpha;
     if ((shade(in, i, atlas, images, layer_tex, frame, grads) * cover).a <= 0.0) discard_fragment();
-    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    constexpr sampler s(filter::linear, mip_filter::linear, address::clamp_to_edge);
     float4 px = frame.sample(s, in.uv);
     return float4(px.a > 0.0 ? px.rgb / px.a : float3(0.0), 1.0);
 }

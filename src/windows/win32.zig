@@ -4,7 +4,7 @@
 const std = @import("std");
 
 pub const HWND = *opaque {};
-/// A dropped-files list (`WM_DROPFILES.wParam`), freed with `DragFinish`.
+/// A file list. WM_DROPFILES transfers ownership; the clipboard only lends it.
 pub const HDROP = *opaque {};
 pub const HINSTANCE = *opaque {};
 pub const HDC = *opaque {};
@@ -167,6 +167,9 @@ pub const MINMAXINFO = extern struct {
     pt_max_track_size: POINT = .{},
 };
 pub extern "user32" fn MessageBoxW(hwnd: ?HWND, text: [*:0]const u16, caption: [*:0]const u16, kind: u32) callconv(.winapi) i32;
+pub extern "user32" fn GetClipboardSequenceNumber() callconv(.winapi) u32;
+pub extern "user32" fn IsClipboardFormatAvailable(format: u32) callconv(.winapi) BOOL;
+pub extern "user32" fn RegisterClipboardFormatW(name: [*:0]const u16) callconv(.winapi) u32;
 pub extern "user32" fn OpenClipboard(hwnd: ?HWND) callconv(.winapi) BOOL;
 pub extern "user32" fn CloseClipboard() callconv(.winapi) BOOL;
 pub extern "user32" fn EmptyClipboard() callconv(.winapi) BOOL;
@@ -174,6 +177,7 @@ pub extern "user32" fn SetClipboardData(format: u32, mem: ?*anyopaque) callconv(
 pub extern "user32" fn GetClipboardData(format: u32) callconv(.winapi) ?*anyopaque;
 pub extern "gdi32" fn SetDIBitsToDevice(hdc: HDC, x: i32, y: i32, w: u32, h: u32, sx: i32, sy: i32, start: u32, lines: u32, bits: *const anyopaque, info: *const BITMAPINFOHEADER, usage: u32) callconv(.winapi) i32;
 pub extern "kernel32" fn GetModuleHandleW(name: ?[*:0]const u16) callconv(.winapi) ?HINSTANCE;
+pub extern "kernel32" fn GetProcAddress(module: HINSTANCE, name: [*:0]const u8) callconv(.winapi) ?*const anyopaque;
 pub extern "kernel32" fn GetCurrentThreadId() callconv(.winapi) u32;
 pub extern "user32" fn GetWindow(hwnd: HWND, cmd: u32) callconv(.winapi) ?HWND;
 pub extern "kernel32" fn CreateDirectoryW(path: [*:0]const u16, security: ?*anyopaque) callconv(.winapi) BOOL;
@@ -182,6 +186,8 @@ pub const ERROR_ALREADY_EXISTS = 183;
 pub extern "kernel32" fn GlobalAlloc(flags: u32, bytes: usize) callconv(.winapi) ?*anyopaque;
 /// `GMEM_MOVEABLE`: what `CreateStreamOnHGlobal` takes.
 pub const GMEM_MOVEABLE = 0x0002;
+pub const GMEM_ZEROINIT = 0x0040;
+pub extern "kernel32" fn GlobalSize(mem: *anyopaque) callconv(.winapi) usize;
 pub extern "kernel32" fn GlobalLock(mem: *anyopaque) callconv(.winapi) ?*anyopaque;
 pub extern "kernel32" fn GlobalUnlock(mem: *anyopaque) callconv(.winapi) BOOL;
 /// Frees a block `GlobalAlloc` made that the clipboard did not take.
@@ -230,6 +236,10 @@ pub const WM_GETOBJECT = 0x003D;
 pub const UiaRootObjectId: i32 = -25;
 pub extern "uiautomationcore" fn UiaReturnRawElementProvider(hwnd: HWND, wp: WPARAM, lp: LPARAM, el: ?*anyopaque) callconv(.winapi) LRESULT;
 pub extern "uiautomationcore" fn UiaHostProviderFromHwnd(hwnd: HWND, out: *?*anyopaque) callconv(.winapi) i32;
+/// UIA's object for an attribute a text range does not support.
+pub extern "uiautomationcore" fn UiaGetReservedNotSupportedValue(out: *?*anyopaque) callconv(.winapi) i32;
+/// UIA's object for an attribute that varies over a text range.
+pub extern "uiautomationcore" fn UiaGetReservedMixedAttributeValue(out: *?*anyopaque) callconv(.winapi) i32;
 pub extern "ole32" fn CoCreateInstance(clsid: *const Guid, outer: ?*anyopaque, ctx: u32, iid: *const Guid, out: *?*anyopaque) callconv(.winapi) i32;
 pub extern "oleaut32" fn SysAllocString(str: [*:0]const u16) callconv(.winapi) ?*anyopaque;
 pub extern "oleaut32" fn SysFreeString(str: ?*anyopaque) callconv(.winapi) void;
@@ -237,6 +247,9 @@ pub extern "oleaut32" fn SysFreeString(str: ?*anyopaque) callconv(.winapi) void;
 /// set of ranges or of doubles (a rectangle) in.
 pub extern "oleaut32" fn SafeArrayCreateVector(vt: u16, low: i32, count: u32) callconv(.winapi) ?*anyopaque;
 pub extern "oleaut32" fn SafeArrayPutElement(arr: *anyopaque, index: *const i32, value: *const anyopaque) callconv(.winapi) i32;
+pub extern "oleaut32" fn SafeArrayGetLBound(arr: *anyopaque, dim: u32, out: *i32) callconv(.winapi) i32;
+pub extern "oleaut32" fn SafeArrayGetUBound(arr: *anyopaque, dim: u32, out: *i32) callconv(.winapi) i32;
+pub extern "oleaut32" fn SafeArrayGetElement(arr: *anyopaque, index: *const i32, out: *anyopaque) callconv(.winapi) i32;
 pub extern "oleaut32" fn SafeArrayDestroy(arr: ?*anyopaque) callconv(.winapi) i32;
 
 pub const Guid = extern struct { a: u32, b: u16, c: u16, d: [8]u8 };
@@ -280,6 +293,9 @@ pub const RRF_RT_REG_DWORD = 0x00000010;
 /// `DWMWA_USE_IMMERSIVE_DARK_MODE` and a `BOOL`, whether its title bar is dark:
 /// documented from Windows 11, honoured from Windows 10 2004 (build 19041).
 pub extern "dwmapi" fn DwmSetWindowAttribute(hwnd: HWND, attribute: u32, value: *const anyopaque, size: u32) callconv(.winapi) i32;
+/// The DWM's default procedure for its own hit testing: answering it is what
+/// lets the Win11 snap-layout flyout appear over an `HTMAXBUTTON` band.
+pub extern "dwmapi" fn DwmDefWindowProc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, result: *LRESULT) callconv(.winapi) BOOL;
 pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 
 // Messages.
@@ -363,6 +379,7 @@ pub const WM_APP = 0x8000;
 
 pub const WS_OVERLAPPEDWINDOW = 0x00CF0000;
 pub const WS_THICKFRAME = 0x00040000;
+pub const WS_MINIMIZEBOX = 0x00020000;
 pub const WS_MAXIMIZEBOX = 0x00010000;
 /// WS_POPUP: no title bar, no border. What a borderless window is made with.
 pub const WS_POPUP = 0x80000000;
@@ -378,6 +395,9 @@ pub const WS_EX_TOPMOST = 0x00000008;
 pub const WS_EX_APPWINDOW = 0x00040000;
 /// WS_EX_LAYERED is what `SetLayeredWindowAttributes` needs.
 pub const WS_EX_LAYERED = 0x00080000;
+/// WS_EX_NOREDIRECTIONBITMAP: the window has no redirection surface, so
+/// the DWM composites what is behind it (a backdrop) through its pixels.
+pub const WS_EX_NOREDIRECTIONBITMAP = 0x00200000;
 
 /// `GetWindowLongPtrW` / `SetWindowLongPtrW`: the extended style.
 pub const GWL_EXSTYLE: i32 = -20;

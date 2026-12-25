@@ -14,30 +14,140 @@ const surface = @import("surface.zig");
 const Surface = surface.Surface;
 const clock = @import("../ui/clock.zig");
 
-/// Whether this frame may go through D3D at all: the window is opaque and no
-/// device failure is known. A layered window's alpha (`opacity` below 1) is
-/// lost on a flip-model swap chain, so below 1 everything D3D — draw *and*
-/// present — stands down for GDI.
+/// Whether this frame may go through D3D at all.
+///
+/// Two windows always take it: one that presents through DirectComposition,
+/// which has no redirection surface for the canvas to draw into, and one that
+/// is not translucent. A layered window's alpha (`opacity` below 1) is lost on
+/// a flip-model swap chain, so below 1 an ordinary window stands down for GDI —
+/// draw *and* present.
 pub fn wantsGpu(self: *Surface) bool {
+    // A composition window presents through the GPU for its whole life: it has
+    // no redirection surface, so the canvas has nowhere to put a frame. That is
+    // a property of the window, not of the material, which can be switched off
+    // and on without the chain ever being remade.
+    if (self.window.composition) return !self.no_d3d and !self.no_gpu;
     return self.window.opacity >= 1 and !self.window.transparent and !self.no_d3d and !self.no_gpu;
+}
+
+/// Whether the window's frames keep their alpha, so the DWM's material shows
+/// behind the client area. A chain made with `CreateSwapChainForHwnd` was
+/// measured refusing a premultiplied desc with `DXGI_ERROR_INVALID_CALL`, so
+/// such a window gets its chain from
+/// `CreateSwapChainForComposition` and a DirectComposition visual
+/// (`dcomp.zig`) — still the GPU, unlike `transparent`, which is the CPU's
+/// `UpdateLayeredWindow`.
+/// What a frame is cleared to before anything is drawn into it.
+///
+/// A composition chain carries alpha, so this colour is what the DWM's layer
+/// shows through — and it is the only place a window with a material can be
+/// translucent at all. Three cases, and they are total:
+///
+///   * a material is on: nothing, so the DWM's layer is the background;
+///   * a composition window without one: the theme's background at the
+///     window's own `opacity`, which is how `setOpacity` reaches a window whose
+///     frames carry alpha (`SetLayeredWindowAttributes` cannot touch a chain);
+///   * anything else: the theme's background, opaque.
+pub fn clearColour(self: *const Surface) types.Color {
+    if (!alphaClient(self)) return self.ctx.theme.background;
+    // With a material the frame is cleared to NOTHING: the DWM draws behind
+    // the client area and an opaque clear would cover it. This is not where a
+    // window's opacity goes — clearing to `alpha(opacity)` here painted a
+    // black sheet over the material, which is exactly what "the material
+    // stopped working" looked like.
+    if (self.window.backdrop.isMaterial()) return types.Color.transparent;
+    // Premultiplied, like the chain: `DXGI_ALPHA_MODE_PREMULTIPLIED` scales
+    // each colour by the alpha, and a channel that is greater than the alpha
+    // makes source-over add instead of blend. `Color.alpha` scales only the
+    // alpha, so a half-opaque theme background handed to this chain would write
+    // bright-and-washed-out rather than faded. Every channel is scaled here.
+    const o: f32 = @floatCast(self.window.opacity);
+    const b = self.ctx.theme.background;
+    return .{ .r = b.r * o, .g = b.g * o, .b = b.b * o, .a = o };
+}
+
+/// Whether the window's frames keep their alpha, so the DWM's layer shows
+/// behind the client area. A chain made with `CreateSwapChainForHwnd` was
+/// measured refusing a premultiplied desc with `DXGI_ERROR_INVALID_CALL`, so
+/// such a window gets its chain from `CreateSwapChainForComposition` and a
+/// DirectComposition visual (`dcomp.zig`) — still the GPU, unlike
+/// `transparent`, which is the CPU's `UpdateLayeredWindow`.
+///
+/// A fact about the window, not about the material, which can change at any
+/// moment: this is fixed at creation and cannot move.
+pub fn alphaClient(self: *const Surface) bool {
+    return self.window.composition;
 }
 
 /// The frame drawn by Direct3D 11 straight into the swap chain's back buffer,
 /// from the instances `frame.zig` made. False when there is no renderer: the
 /// canvas then draws the frame instead.
+/// How many swap chains a window may fail to make before the retrying stops.
+/// Enough to ride out a transient failure — a chain that did not fit the
+/// window's state, a device busy — and few enough that a permanent one is said
+/// once instead of once per frame.
+const chain_tries_before_giving_up: u8 = 8;
+
+/// What to do after a swap chain could not be made.
+pub const ChainFailure = enum {
+    /// Try again, after a pause: the condition may settle.
+    retry,
+    /// Said once, and then nothing until the window itself changes.
+    give_up,
+    /// Already given up on — nothing to say, and no frame asked for.
+    silent,
+};
+
+pub fn chainFailureAction(tries: u8) ChainFailure {
+    if (tries <= chain_tries_before_giving_up) return .retry;
+    if (tries == chain_tries_before_giving_up + 1) return .give_up;
+    return .silent;
+}
+
 pub fn paintGpu(self: *Surface, h: w.HWND) bool {
     if (self.no_d3d or self.no_gpu) return false;
     const pw: u32 = @intFromFloat(@max(1, @round(self.size.w * self.scale)));
     const ph: u32 = @intFromFloat(@max(1, @round(self.size.h * self.scale)));
     if (self.presenter == null) {
-        self.presenter = d3d.Presenter.init(h, pw, ph) catch {
-            self.no_d3d = true;
+        self.presenter = d3d.Presenter.initAlpha(h, pw, ph, alphaClient(self)) catch |e| {
+            // Not `no_d3d`: that is "this build cannot use Direct3D at all", and
+            // it is permanent. This is one failed creation, and the window's own
+            // style is what most often causes it — a chain made for a window
+            // with no redirection surface does not fit the same window after
+            // `setBackdrop` takes the material away, and the next frame's
+            // attempt is exactly the one that should succeed. Latching the
+            // failure here is what made a material that was switched off and
+            // back on stay gone: the frame that would have rebuilt the chain
+            // never ran.
+            // A failure is worth retrying — a chain made for the wrong window
+            // state is the usual cause, and the next frame may fit the right
+            // one. But a window that can never have a chain (no DirectComposition
+            // device: some RDP sessions, some VMs) would retry at frame rate
+            // forever, one warning per frame. The count is what makes a
+            // permanent failure settle instead of filling the log; `release`
+            // resets it, so a real change to the window gets a fresh attempt.
+            self.chain_tries +|= 1;
+            switch (chainFailureAction(self.chain_tries)) {
+                .retry => {
+                    std.log.warn("nanoui: no swap chain for {d}x{d} yet ({d} of {d}): {t}", .{ pw, ph, self.chain_tries, chain_tries_before_giving_up, e });
+                    // `requestFrame`, not `frameIn`: this runs from `paintGpu`,
+                    // which is *after* `buildFrame` has already read `frame_in`
+                    // and armed its timer, and `buildFrame` clears the field on
+                    // its next pass. A `frameIn` set here is therefore never
+                    // seen — the retry would never happen at all, which is worse
+                    // than asking at frame rate. The count is what bounds it.
+                    self.requestFrame();
+                },
+                .give_up => std.log.err("nanoui: this window cannot have a swap chain; its frames have nowhere to go, and it is not retried until the window changes: {t}", .{e}),
+                .silent => {},
+            }
             nameCpu(self);
             return false;
         };
         // The beat is this swap chain's monitor's from now on.
         @import("surface_pace.zig").updateOutput(self);
         self.display_info = self.presenter.?.displayInfo();
+        self.colour_dirty = self.colour != .sdr_srgb;
     }
     const p = &self.presenter.?;
     // The drag state is set before the size is given to the swap chain: a drag
@@ -46,6 +156,11 @@ pub fn paintGpu(self: *Surface, h: w.HWND) bool {
     p.resizing = self.dragging;
     p.resize(pw, ph) catch |e| {
         std.log.warn("nanoui: the swap chain could not be sized for {d}x{d}: {t}", .{ pw, ph, e });
+        // Asked again for the next frame: nothing else will. A failure here is
+        // often the previous chain's teardown still being processed, and the
+        // next frame is the retry. Without this the window keeps the frame it
+        // last managed, and the material never comes back.
+        self.requestFrame();
         return false;
     };
     if (self.gpu == null) {
@@ -56,19 +171,43 @@ pub fn paintGpu(self: *Surface, h: w.HWND) bool {
         self.gpu = d3d11.Renderer.initOn(@ptrCast(d3d.Presenter.deviceOf(p)), @ptrCast(d3d.Presenter.contextOf(p)), cache_root) catch {
             self.no_gpu = true;
             nameCpu(self);
+            // Asked again for the next frame: `no_gpu` is cleared by `release`,
+            // and a composition window has no other path to the screen — a
+            // renderer that could not be made once settles into a blank window
+            // if nothing is ever asked again.
+            self.requestFrame();
             return false;
         };
     }
     const g = &self.gpu.?;
-    const bg = self.ctx.theme.background;
+    // A material is drawn by the DWM behind the client area, so the frame is
+    // cleared to transparent while one is on: an opaque clear would cover it.
+    // Without a material the same chain is cleared to the theme's background —
+    // the window still presents through composition, it just has nothing of
+    // the DWM's to show through, so `.none` needs no new chain and no style.
+    const bg = clearColour(self);
     p.setBackground(bg.r, bg.g, bg.b);
     g.sync(self.text.mask(), self.text.atlas.generation, self.text.images.pictures(), self.text.images.generation);
     // What the app asked the window to show (`setColour`), at this frame's
     // boundary: no back buffer is held yet (`ResizeBuffers` needs none).
-    if ((self.colour == .extended_linear) != p.extended) {
-        _ = p.setExtended(self.colour == .extended_linear);
-        self.display_info = p.displayInfo();
-        self.ctx.changed = true;
+    if (self.colour_dirty) {
+        self.colour_dirty = false;
+        const display = @import("surface_display.zig");
+        switch (display.syncAction(self.colour, p.extended, true, self.display_info.hdr_output)) {
+            .set_extended => {
+                const was = p.extended;
+                _ = p.setExtended(true);
+                self.display_info = p.displayInfo();
+                if (p.extended != was) self.ctx.changed = true;
+            },
+            .set_sdr => {
+                const was = p.extended;
+                _ = p.setExtended(false);
+                self.display_info = p.displayInfo();
+                if (p.extended != was) self.ctx.changed = true;
+            },
+            .none => {},
+        }
     }
     g.extended = p.extended;
     g.sdr_white_scale = self.display_info.sdr_white_scale;
@@ -84,9 +223,11 @@ pub fn paintGpu(self: *Surface, h: w.HWND) bool {
     const draw_w: f32 = @as(f32, @floatFromInt(p.width)) / self.scale;
     const draw_h: f32 = @as(f32, @floatFromInt(p.height)) / self.scale;
     const draw_size: types.Size = .{ .w = @min(self.size.w, draw_w), .h = @min(self.size.h, draw_h) };
-    // The frame's textures (`ui.texture`): uploaded into their slots and
-    // sampled by the texture instances, as the CPU path draws them.
+    // The frame's textures (`ui.texture`) and multi-stop gradients: uploaded into
+    // their slots and sampled during drawing, as the CPU path draws them.
     g.textures = self.ctx.textures.items;
+    g.gradients = self.ctx.gradients.items;
+    g.time = @floatCast(self.ctx.time);
     const t_draw = clock.now();
     g.draw(self.instances.items, draw_size, self.scale, bg, @ptrCast(back));
     const t_present = clock.now();
@@ -134,10 +275,26 @@ pub fn release(self: *Surface) void {
     self.gpu = null;
     if (self.presenter) |*p| p.deinit();
     self.presenter = null;
+    // A renderer that could not be made is retried by the next frame that
+    // wants one. Latching it is what made one failed creation outlive the
+    // reason for it — a device lost at the wrong moment disabled the GPU path
+    // for the rest of the window's life, and a composition window has no
+    // other path at all.
+    self.no_gpu = false;
+    // A fresh attempt after a change to the window, even if the last chain
+    // could not be made: the reason may be gone with the window's old state.
+    self.chain_tries = 0;
 }
 
 /// The frame the screen is given is drawn on the CPU: the view names that
 /// from the next frame on.
+/// What to call the renderer when the GPU is not drawing.
+///
+/// `ctx.renderer` is a short label a window shows ("Metal", "OpenGL", "CPU"),
+/// so it stays one: a composition window that could not get its chain is still
+/// "CPU" there, because nothing else is drawing for it either. That a canvas
+/// frame cannot reach such a window is said where it happens — the error at the
+/// failed creation — rather than in a status string sized for four letters.
 fn nameCpu(self: *Surface) void {
     if (std.mem.eql(u8, self.ctx.renderer, "CPU")) return;
     self.ctx.renderer = "CPU";
@@ -152,16 +309,21 @@ pub fn present(self: *Surface, h: w.HWND) bool {
     const pw: u32 = @intCast(self.pixels.width);
     const ph: u32 = @intCast(self.pixels.height);
     if (self.presenter == null) {
-        self.presenter = d3d.Presenter.init(h, pw, ph) catch {
-            self.no_d3d = true;
+        self.presenter = d3d.Presenter.initAlpha(h, pw, ph, alphaClient(self)) catch |e| {
+            std.log.warn("nanoui: no swap chain to present into yet: {t}", .{e});
             return false;
         };
     }
     const p = &self.presenter.?;
     // The CPU's pixels are BGRA8: an scRGB chain goes back first.
-    if (p.extended) _ = p.setExtended(false);
-    const bg = self.ctx.theme.background;
-    p.setBackground(bg.r, bg.g, bg.b);
+    if (p.extended) {
+        _ = p.setExtended(false);
+        self.colour_dirty = self.colour != .sdr_srgb;
+    }
+    const bg = clearColour(self);
+    // `SetBackgroundColor` only affects a DXGI_SCALING_NONE chain; a composition
+    // chain is STRETCH, so the clear below is the only background it has.
+    if (!alphaClient(self)) p.setBackground(bg.r, bg.g, bg.b);
     p.upload(self.pixels.bytes, pw, ph) catch |e| {
         std.log.warn("nanoui: the canvas could not reach the swap chain: {t}", .{e});
         p.deinit();
@@ -181,8 +343,12 @@ pub fn present(self: *Surface, h: w.HWND) bool {
 
 /// What the last frame drew, for the damage the CPU path reports to GDI.
 pub fn shown(self: *Surface) canvas.Frame {
-    const clear = if (self.window.transparent) types.Color.transparent else self.ctx.theme.background;
-    return .{ .instances = self.instances.items, .text = &self.text, .clear = clear, .size = self.size, .scale = self.scale, .textures = self.ctx.textures.items, .gradients = self.ctx.gradients.items };
+    // The same colour the GPU path clears to: `present` can carry these pixels
+    // into the chain, so the two paths must agree on the background of every
+    // window kind — a `transparent` one sends this alpha to the DWM through
+    // `UpdateLayeredWindow`, a composition one through its swap chain.
+    const clear = if (self.window.transparent) types.Color.transparent else clearColour(self);
+    return .{ .instances = self.instances.items, .text = &self.text, .clear = clear, .size = self.size, .scale = self.scale, .textures = self.ctx.textures.items, .gradients = self.ctx.gradients.items, .time = self.ctx.time };
 }
 
 /// A transparent window's frame: drawn by the canvas (only what changed)
@@ -250,7 +416,7 @@ pub fn paint(self: *Surface, h: w.HWND) void {
     if (self.size_dirty and !self.in_frame) {
         self.size_dirty = false;
         self.in_frame = true;
-        defer self.in_frame = false;
+        defer @import("window.zig").endFrame(self);
         self.buildFrame();
     }
     if (self.window.transparent) return presentLayered(self, h);
@@ -259,9 +425,19 @@ pub fn paint(self: *Surface, h: w.HWND) void {
     // a DXGI flip-model swap chain, so a GPU frame would not fade. Below 1 the
     // canvas draws the frame and GDI copies the pixels into the layered
     // window, which does show the alpha; at 1 the GPU is picked back up.
-    // The first frame is the canvas's even with a GPU: loading the driver
-    // takes ~150 ms, and the window can show its content without it.
-    if (wantsGpu(self) and self.gpu != null and paintGpu(self, h)) return;
+    // The canvas can come first on an ordinary window — it has a redirection
+    // surface, so `SetDIBitsToDevice` reaches the screen while the driver loads
+    // (~150 ms) and the window shows its content without it. A window with a
+    // material has no such surface, so there is no such head start: GDI writes
+    // into nothing, and the frame is lost.
+    //
+    // So `paintGpu` is asked whenever the window wants the GPU, whether or not
+    // a renderer exists yet — it makes one. Requiring one here is what made a
+    // material that had been switched off and on again stay gone: `setBackdrop`
+    // drops the renderer and the chain, so the first frame after the material
+    // came back fell through to the canvas, which had nowhere to put it, and
+    // nothing asked for another frame.
+    if (wantsGpu(self) and paintGpu(self, h)) return;
     self.pixels.draw(self.gpa, shown(self));
     const px = &self.pixels;
     if (px.bytes.len == 0) return;
@@ -288,6 +464,7 @@ pub fn verify(self: *Surface) void {
     var pictures = self.text.images.pictures();
     pictures.textures = self.ctx.textures.items;
     pictures.gradients = self.ctx.gradients.items;
+    raster.time = @floatCast(self.ctx.time);
     raster.draw(whole, self.instances.items, self.text.mask(), pictures, self.scale, self.ctx.theme.background);
     var differ: usize = 0;
     for (whole_bytes, px.bytes) |a, b| {

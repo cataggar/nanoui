@@ -1,4 +1,4 @@
-//! Slug-style analytic GPU quadratic Bezier vector text (`Kind.vector_text = 13`):
+//! Slug-style analytic GPU quadratic Bezier vector text (`Kind.vector_text = 14`):
 //! shared cross-renderer parity scene (`360 x 300`), auto-promotion & opt-out,
 //! multi-scale coverage (`0.5x..16x`), backface culling & mirror, rounded clip &
 //! horizontal fade, `PixelCanvas` incremental damage + reset invalidation, and
@@ -12,7 +12,7 @@ const raster = @import("raster.zig");
 const slug_store = @import("slug_store.zig");
 const portable = @import("text.zig").portable or @import("../backend.zig").is_embed;
 
-/// Shared `360 x 300` scene exercising `Kind.vector_text = 13` across explicit
+/// Shared `360 x 300` scene exercising `Kind.vector_text = 14` across explicit
 /// regular/bold/italic vector text, rotation, minification & magnification,
 /// 2x2 affine shear, 3D perspective `turn` (front, mirrored back, hidden culled),
 /// and rounded-clipped + horizontally faded single-line vector text.
@@ -96,6 +96,14 @@ pub const Scene = struct {
     }
 };
 
+/// The bundled font for tests that measure outlines: the system's differs by
+/// machine, and macOS 27 draws its own from other outlines at each size.
+const bundled = "slug-test-sans";
+
+fn addBundled() !void {
+    try ui.registerFontFace(testing.allocator, .{ .family = bundled, .bytes = @embedFile("web_fonts/DejaVuSans.ttf") });
+}
+
 fn countKind(instances: []const gpu.Instance, kind: f32) usize {
     var n: usize = 0;
     for (instances) |inst| if (inst.kind == kind) {
@@ -134,12 +142,14 @@ test "slug: static axis-aligned text stays bitmap Kind.text with zero SlugStore 
 }
 
 test "slug: explicit vector text skips whitespace, caches outlines across sizes, and renders 0.5x..16x" {
+    try addBundled();
+    defer ui.unregisterFontFamilies(bundled);
     const Sized = struct {
         pt: f32 = 12,
         fn view(s: *@This(), c: *ui.Context) void {
             const root = ui.div(c).column().sizeFull().p(4).bg(.hex(0x000000));
             defer root.end();
-            ui.text(c, "A B", .{ .size = s.pt, .vector = true, .color = .hex(0xffffff) });
+            ui.text(c, "A B", .{ .family = bundled, .size = s.pt, .vector = true, .color = .hex(0xffffff) });
         }
     };
     var s: Sized = .{ .pt = 12 };
@@ -274,6 +284,8 @@ test "slug: transforms and active motion auto-promote text, and auto_vector_text
 }
 
 test "slug: backface culling, mirror, rounded clip, fade, and PixelCanvas damage/reset parity" {
+    try addBundled();
+    defer ui.unregisterFontFamilies(bundled);
     const Card = struct {
         face: ui.Face = .front,
         turn: f32 = 2.4,
@@ -310,7 +322,7 @@ test "slug: backface culling, mirror, rounded clip, fade, and PixelCanvas damage
             defer box.end();
             const shift = ui.div(c).absolute().offset(-3, -6);
             defer shift.end();
-            ui.text(c, "H", .{ .size = 36, .weight = .bold, .vector = true, .color = .hex(0xffffff) });
+            ui.text(c, "H", .{ .family = bundled, .size = 36, .weight = .bold, .vector = true, .color = .hex(0xffffff) });
         }
     };
     var cv_state: ClipView = .{ .round = 0 };
@@ -390,7 +402,7 @@ test "slug: backface culling, mirror, rounded clip, fade, and PixelCanvas damage
             tf.frame();
             canvas.draw(gpa, .{
                 .instances = tf.instances.items,
-                .text = &tf.text,
+                .text = tf.text,
                 .clear = tf.theme.background,
                 .size = tf.size,
                 .scale = tf.scale,

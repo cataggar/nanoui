@@ -43,6 +43,7 @@ export interface LoadOptions<Host = Record<string, unknown>> {
   imageConcurrency?: number;
   imageFetch?: (url: string, init: RequestInit) => Promise<Response>;
   gpu?: "auto" | "webgpu" | "webgl2";
+  cpu?: boolean;
   canvas?: HTMLCanvasElement | OffscreenCanvas;
   device?: unknown;
   format?: CanvasTextureFormat;
@@ -57,6 +58,12 @@ export interface StartOptions<Host = Record<string, unknown>> extends LoadOption
   height?: number;
   scale?: number;
   ime?: "auto" | "editcontext" | "textarea";
+  cpuFallback?: boolean;
+  cpuMaxScale?: number;
+  semantics?: boolean;
+  themeRoot?: HTMLElement;
+  keyboard?: (event: KeyboardEvent) => boolean;
+  replaceOffscreenCanvas?: () => OffscreenCanvas | null | Promise<OffscreenCanvas | null>;
   requestAnimationFrame?: (callback: FrameRequestCallback) => number;
   cancelAnimationFrame?: (handle: number) => void;
   onDeviceLost?: (info: unknown) => void;
@@ -68,15 +75,16 @@ export interface WebRuntime<
   Host = Record<string, unknown>,
   Events = Record<string, never>,
 > {
-  backend: "webgpu" | "webgl2";
+  readonly backend: "webgpu" | "webgl2" | "canvas2d";
   instance: WebAssembly.Instance;
   exports: WebAssembly.Exports;
   readonly memory: WebAssembly.Memory;
-  readonly device: unknown;
-  gpu: unknown;
+  readonly device: unknown | undefined;
+  gpu: unknown | null;
   js: JSBridge;
   rpc: RpcClient<Services, Events, Host>;
   host?: unknown;
+  readonly canvas?: HTMLCanvasElement | OffscreenCanvas;
   setDevice?: (device: unknown) => Promise<void>;
   requestFrame?: () => void;
   destroy(): void;

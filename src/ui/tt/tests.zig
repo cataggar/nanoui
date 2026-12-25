@@ -77,6 +77,39 @@ test "a font the app brings is found by its family, from its bytes" {
     try std.testing.expect(db.family("No Such Family", 400, false) == null);
 }
 
+test "a family the app brought is answered without scanning the system's fonts" {
+    const gpa = std.testing.allocator;
+    const data = load(gpa) orelse return error.SkipZigTest;
+    defer gpa.free(data);
+    var db = fontdb.Db.init(gpa, std.testing.io);
+    defer db.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    // A folder of no fonts stands in for the system's: a miss scans only it.
+    db.fonts_dir = try @import("../../temp_path.zig").tmpDirPath(&tmp, std.testing.io, &buf);
+    db.addMemory(data);
+    // Its own copy: a name is kept in its face, which moves as faces are added.
+    const family = try gpa.dupe(u8, db.faces.items[0].style.name());
+    defer gpa.free(family);
+    // Every weight and slant of a brought family: its own nearest face.
+    for ([_]u16{ 100, 400, 700, 900 }) |w| for ([_]bool{ false, true }) |italic| {
+        try std.testing.expectEqual(@as(?u32, 0), db.family(family, w, italic));
+    };
+    try std.testing.expect(!db.scanned);
+    try std.testing.expectEqual(@as(usize, 0), db.scan_directories);
+    // A family nobody brought is looked for on disk.
+    try std.testing.expect(db.family("No Such Family", 400, false) == null);
+    try std.testing.expect(db.scanned);
+    try std.testing.expectEqual(@as(usize, 1), db.scan_directories);
+    // The brought family is still its own once the disk was read, and a
+    // face of it brought after the scan is matched too.
+    try std.testing.expectEqual(@as(?u32, 0), db.family(family, 400, false));
+    db.addMemory(data);
+    db.faces.items[db.faces.items.len - 1].style.weight = 700;
+    try std.testing.expectEqual(@as(?u32, @intCast(db.faces.items.len - 1)), db.family(family, 700, false));
+}
+
 fn fontPath() ?[]const u8 {
     for (candidates) |path| {
         const file = std.Io.Dir.cwd().openFile(std.testing.io, path, .{}) catch continue;
@@ -129,8 +162,11 @@ test "font index hits without scanning and directory changes rebuild it" {
     // Outside the indexed folder and below cache, never backed-up app data.
     const cache_dir = try std.fs.path.join(gpa, &.{ root, "cache" });
     defer gpa.free(cache_dir);
-    const cache_path = try std.fs.path.join(gpa, &.{ cache_dir, "font-index-v2.bin" });
+    const cache_path = try std.fs.path.join(gpa, &.{ cache_dir, fontdb.index_file });
     defer gpa.free(cache_path);
+    // An index an older reader left behind.
+    try tmp.dir.createDir(std.testing.io, "cache", .default_dir);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "cache/" ++ fontdb.retired_index_files[1], .data = "old" });
 
     var faces: usize = 0;
     {
@@ -141,6 +177,7 @@ test "font index hits without scanning and directory changes rebuild it" {
         try std.testing.expectEqualStrings(cache_path, db.cache_path.?);
         db.scan();
         try std.testing.expectEqual(@import("fontindex.zig").State.written, db.cache.state);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "cache/" ++ fontdb.retired_index_files[1], .{}));
         try std.testing.expect(db.scan_files > 0 and db.scan_directories > 0);
         faces = db.faces.items.len;
         try std.testing.expect(faces > 0);
@@ -271,7 +308,7 @@ test "an unsupported cmap does not invalidate other warm font faces" {
     defer gpa.free(fonts_dir);
     const cache_dir = try std.fs.path.join(gpa, &.{ root, "cache" });
     defer gpa.free(cache_dir);
-    const cache_path = try std.fs.path.join(gpa, &.{ cache_dir, "font-index-v2.bin" });
+    const cache_path = try std.fs.path.join(gpa, &.{ cache_dir, fontdb.index_file });
     defer gpa.free(cache_path);
 
     for (0..3) |run| {
@@ -313,7 +350,7 @@ test "a font folder that isn't there leaves the font index written and then hit"
     // As a per-user font folder is until the user installs a font.
     const missing = try std.fs.path.join(gpa, &.{ root, "no-fonts-yet" });
     defer gpa.free(missing);
-    const cache_path = try std.fs.path.join(gpa, &.{ root, "font-index-v2.bin" });
+    const cache_path = try std.fs.path.join(gpa, &.{ root, fontdb.index_file });
     defer gpa.free(cache_path);
     for ([_]@import("fontindex.zig").State{ .written, .hit }) |expected| {
         var db = fontdb.Db.init(gpa, std.testing.io);
@@ -494,7 +531,7 @@ test "an unreadable font during a cold scan does not stay missing after access i
     defer gpa.free(fonts_dir);
     const cache_dir = try std.fs.path.join(gpa, &.{ root, "cache" });
     defer gpa.free(cache_dir);
-    const cache_path = try std.fs.path.join(gpa, &.{ cache_dir, "font-index-v2.bin" });
+    const cache_path = try std.fs.path.join(gpa, &.{ cache_dir, fontdb.index_file });
     defer gpa.free(cache_path);
     const blocked = try std.fs.path.join(gpa, &.{ fonts_dir, "b.ttf" });
     defer gpa.free(blocked);
@@ -536,7 +573,7 @@ test "a second scan preserves the disk face start and failed loads still invalid
     defer gpa.free(fonts_dir);
     const cache_dir = try std.fs.path.join(gpa, &.{ root, "cache" });
     defer gpa.free(cache_dir);
-    const cache_path = try std.fs.path.join(gpa, &.{ cache_dir, "font-index-v2.bin" });
+    const cache_path = try std.fs.path.join(gpa, &.{ cache_dir, fontdb.index_file });
     defer gpa.free(cache_path);
 
     var db = fontdb.Db.init(gpa, std.testing.io);

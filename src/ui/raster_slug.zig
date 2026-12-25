@@ -1,4 +1,4 @@
-//! CPU renderer for `gpu.Kind.vector_text` (`13`): evaluates analytic Slug
+//! CPU renderer for `gpu.Kind.vector_text` (`14`): evaluates analytic Slug
 //! curve-band coverage (`slug_store.evalCoverage`) directly from `Mask.slug_words`
 //! across axis-aligned, affine-transformed, mirrored, and 3D perspective-turned quads.
 const std = @import("std");
@@ -40,7 +40,7 @@ pub fn vectorGlyph(out: gpu.Pixels, i: *const gpu.Instance, mask: *const raster.
                 const lx = sx - i.rect[0];
                 if (lx < 0.0 or lx > i.rect[2]) continue;
                 if (i.border_width > 0.0 and sx >= i.radius) continue;
-                const clip_cover = raster.clipCover(i, sx, sy, inv_scale);
+                const clip_cover = raster.clipAndPulse(i, sx, sy, inv_scale);
                 if (clip_cover <= 0.0) continue;
                 const rc: [2]f32 = .{ i.uv[0] + lx * uv_scale_x, rc_y };
                 var cov = slug_store.evalCoverage(mask.slug_words, blob, rc, ems_per_pixel);
@@ -77,7 +77,7 @@ pub fn vectorGlyph(out: gpu.Pixels, i: *const gpu.Instance, mask: *const raster.
             const ly = p0.unrot[1] - i.rect[1];
             if (lx < -slack or ly < -slack or lx > i.rect[2] + slack or ly > i.rect[3] + slack) continue;
             if (i.border_width > 0.0 and p0.world[0] >= i.radius) continue;
-            const clip_cover = raster.clipCover(i, p0.landed[0], p0.landed[1], inv_scale);
+            const clip_cover = raster.clipAndPulse(i, p0.landed[0], p0.landed[1], inv_scale);
             if (clip_cover <= 0.0) continue;
 
             const ems_per_pixel: [2]f32 = if (i.turn[0] == 0.0) affine_epp else blk: {

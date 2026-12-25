@@ -46,7 +46,7 @@ comptime {
     std.debug.assert(@offsetOf(gpu.Instance, "turn") == 144);
     std.debug.assert(@offsetOf(gpu.Instance, "m") == 160);
     std.debug.assert(@offsetOf(gpu.Instance, "mt") == 176);
-    std.debug.assert(Kind.vector_text == 13);
+    std.debug.assert(Kind.vector_text == 14);
 }
 
 /// Sub-rectangle modified in an atlas since the previous `Host.frame` call.

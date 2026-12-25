@@ -456,3 +456,33 @@ test "canvas inside layout-projected grid cell is not culled mid-glide" {
     }
     try testing.expect(found_blue);
 }
+
+test "a wrapping row in a grid cell is as tall as its lines at the cell's width" {
+    const View = struct {
+        row: u64 = 0,
+        below: u64 = 0,
+        fn build(s: *@This(), c: *ui.Context) void {
+            const cols = [_]ui.Track{ .{ .fr = 1 }, .{ .fr = 1 } };
+            const rows = [_]ui.Track{ .auto, .auto };
+            const g = ui.div(c).grid(&cols, &rows).wFull();
+            defer g.end();
+            // Five 40-point boxes, 10 apart: two fit a line in 100 points.
+            const tags = ui.div(c).row().gap(10).wrapRows(4);
+            s.row = tags.id();
+            for (0..5) |_| ui.div(c).w(40).h(20).end();
+            tags.end();
+            ui.div(c).h(10).end();
+            const under = ui.div(c).h(12);
+            s.below = under.id();
+            under.end();
+        }
+    };
+    var v: View = .{};
+    var t: ui.Tester = undefined;
+    try t.init(testing.allocator, .init(&v, View.build), .{ .width = 200, .height = 200, .scale = 1 });
+    defer t.deinit();
+    t.frame();
+    try testing.expectEqual(@as(f32, 100), t.ctx.rects.get(v.row).?.w);
+    try testing.expectEqual(@as(f32, 3 * 20 + 2 * 4), t.ctx.rects.get(v.row).?.h);
+    try testing.expectEqual(@as(f32, 68), t.ctx.rects.get(v.below).?.y);
+}

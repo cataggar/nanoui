@@ -6,12 +6,31 @@ const gpu = @import("../ui/gpu.zig");
 const text = @import("../ui/text.zig");
 const frames = @import("../ui/frame.zig");
 const webgpu = @import("../ui/webgpu.zig");
+const file_bridge = @import("file_bridge.zig");
+const glyph_fallback = @import("../ui/glyph_fallback.zig");
 pub const Renderer = webgpu.Renderer;
 pub const Target = webgpu.Target;
 pub const js = @import("js.zig");
 pub const rpc = @import("rpc.zig");
 
 const host = if (@import("builtin").is_test) struct {
+    pub fn cpu_backend() bool {
+        return false;
+    }
+    pub fn present_cpu(_: [*]const u8, _: u32, _: u32) void {}
+    pub fn prefers_dark() bool {
+        return false;
+    }
+    pub fn page_theme(_: bool, _: f32, _: f32, _: f32, _: f32) void {}
+    pub fn glyph_measure(_: [*]const u8, _: usize, _: f32) f32 {
+        return 0;
+    }
+    pub fn glyph_box(_: [*]const u8, _: usize, _: f32, _: *[4]f32) bool {
+        return false;
+    }
+    pub fn glyph_draw(_: [*]const u8, _: usize, _: f32, _: [*]u8, _: u32, _: u32, _: f32, _: f32) bool {
+        return false;
+    }
     pub fn request_frame() void {}
     pub fn request_after(_: f64) void {}
     pub fn now_ms() f64 {
@@ -22,6 +41,13 @@ const host = if (@import("builtin").is_test) struct {
         unreachable;
     }
 } else struct {
+    pub extern "nanoui_web" fn cpu_backend() bool;
+    pub extern "nanoui_web" fn present_cpu(ptr: [*]const u8, width: u32, height: u32) void;
+    pub extern "nanoui_web" fn prefers_dark() bool;
+    pub extern "nanoui_web" fn page_theme(dark: bool, r: f32, g: f32, b: f32, alpha: f32) void;
+    pub extern "nanoui_web" fn glyph_measure(text_bytes: [*]const u8, len: usize, size: f32) f32;
+    pub extern "nanoui_web" fn glyph_box(text_bytes: [*]const u8, len: usize, px: f32, out: *[4]f32) bool;
+    pub extern "nanoui_web" fn glyph_draw(text_bytes: [*]const u8, len: usize, px: f32, ptr: [*]u8, width: u32, height: u32, ascent: f32, left: f32) bool;
     pub extern "nanoui_web" fn request_frame() void;
     pub extern "nanoui_web" fn request_after(ms: f64) void;
     pub extern "nanoui_web" fn now_ms() f64;
@@ -29,6 +55,13 @@ const host = if (@import("builtin").is_test) struct {
     pub extern "nanoui_web" fn run_forever() noreturn;
 };
 
+const cpu_backend = host.cpu_backend;
+const present_cpu = host.present_cpu;
+const prefers_dark = host.prefers_dark;
+const page_theme = host.page_theme;
+const glyph_measure = host.glyph_measure;
+const glyph_box = host.glyph_box;
+const glyph_draw = host.glyph_draw;
 pub const request_frame = host.request_frame;
 pub const request_after = host.request_after;
 pub const now_ms = host.now_ms;
@@ -40,13 +73,6 @@ pub const image_cache = @import("image_cache.zig");
 pub const ImageCache = image_cache.ImageCache;
 
 pub var active: ?*Surface = null;
-const SurfaceExports = struct {
-    comptime {
-        _ = @import("exports.zig");
-        _ = @import("exports_input.zig");
-        _ = &image_cache_host.exports.nanoui_web_image_complete;
-    }
-};
 
 /// Optional fallback fonts shipped with the web examples. Applications may
 /// instead register their own embedded fonts with ui.registerFont.
@@ -55,24 +81,63 @@ pub fn registerBundledFonts() bool {
         ui.registerFont(@embedFile("../ui/web_fonts/DejaVuSans-Bold.ttf"));
 }
 
+/// Characters no registered font has, drawn with the browser's own fonts.
+const browser_glyphs: glyph_fallback.Hooks = .{
+    .measure = struct {
+        fn f(_: ?*anyopaque, chars: []const u8, size: f32) f32 {
+            return glyph_measure(chars.ptr, chars.len, size);
+        }
+    }.f,
+    .box = struct {
+        fn f(_: ?*anyopaque, chars: []const u8, px: f32) ?glyph_fallback.Raster {
+            var out: [4]f32 = undefined;
+            if (!glyph_box(chars.ptr, chars.len, px, &out)) return null;
+            if (!(out[0] >= 1 and out[0] <= 512 and out[1] >= 1 and out[1] <= 512)) return null;
+            return .{ .width = @intFromFloat(out[0]), .height = @intFromFloat(out[1]), .ascent = out[2], .left = out[3] };
+        }
+    }.f,
+    .draw = struct {
+        fn f(_: ?*anyopaque, chars: []const u8, px: f32, box: glyph_fallback.Raster, rgba: []u8) bool {
+            return glyph_draw(chars.ptr, chars.len, px, rgba.ptr, box.width, box.height, box.ascent, box.left);
+        }
+    }.f,
+};
+
 pub const Options = struct {
     allocator: std.mem.Allocator = std.heap.wasm_allocator,
     width: f32 = 420,
     height: f32 = 300,
     scale: f32 = 1,
-    theme: ui.Theme = .light,
+    /// A fixed theme. When null, the view's choice or browser's
+    /// prefers-color-scheme applies.
+    theme: ?ui.Theme = null,
+    /// Draw characters no registered font has with the browser's fonts.
+    browser_glyphs: bool = true,
 };
 
 pub const Surface = struct {
+    // Exported with the first Surface, so a module that only uses `web.js` or
+    // `web.rpc` imports nothing of the canvas.
+    comptime {
+        _ = @import("exports.zig");
+        _ = @import("exports_input.zig");
+        _ = @import("interaction.zig");
+        _ = &image_cache_host.exports.nanoui_web_image_complete;
+    }
+
     gpa: std.mem.Allocator,
     ctx: ui.Context,
     text: text.TextSystem,
     view: ui.View,
-    renderer: webgpu.Renderer,
+    renderer: ?webgpu.Renderer,
+    pixels: std.ArrayList(u8) = .empty,
+    files: file_bridge.State = .{},
     instances: std.ArrayList(gpu.Instance) = .empty,
     size: ui.Size,
     scale: f32,
     theme: ui.Theme,
+    theme_override: ?ui.Theme,
+    last_page_theme: ?PageTheme = null,
     dirty: bool = true,
     lost: bool = false,
     last_time: f64 = 0,
@@ -92,6 +157,8 @@ pub const Surface = struct {
     pending_text_valid: bool = false,
     clipboard_wrote: bool = false,
     ime_state: [8]f32 = @splat(0),
+    key_text: [4]u8 = undefined,
+    text_op: [1]@import("../ui/input.zig").TextOp = undefined,
     frame_log: ?ui.FrameLog = null,
     last_record: u32 = 0xffffffff,
 
@@ -110,6 +177,17 @@ pub const Surface = struct {
         return &s.frame_log.?;
     }
 
+    /// Called when the browser's color scheme changes.
+    pub fn refreshTheme(s: *Surface) void {
+        if (s.theme_override != null) return;
+        const next = systemTheme();
+        if (std.meta.eql(next, s.theme)) return;
+        s.theme = next;
+        // A wheel event in the same frame must not retain the old palette.
+        s.ctx.retain.scroll_scene_ok = false;
+        s.requestFrame();
+    }
+
     pub fn requestFrame(s: *Surface) void {
         s.dirty = true;
         if (!s.lost) request_frame();
@@ -123,26 +201,43 @@ pub const Surface = struct {
         s.text.setScale(s.scale);
         s.dirty = false;
         s.ctx.frame_time = dt;
-        s.ctx.renderer = if (webgpu.api.backend() == 1) "WebGL2" else "WebGPU";
+        s.ctx.renderer = if (s.renderer == null) "Canvas 2D" else if (webgpu.api.backend() == 1) "WebGL2" else "WebGPU";
         if (s.pending_chars.items.len > 0 and s.ctx.input.chars.len == 0) s.ctx.input.chars = s.pending_chars.items;
-        if (s.pending_ops.items.len > 0) s.ctx.input.ops = s.pending_ops.items;
-        const theme = s.ctx.theme_chosen orelse s.theme;
-        const result = frames.run(&s.ctx, s.view, &s.text, &s.instances, s.size, s.scale, theme, dt, time - s.start_time);
+        if (s.pending_ops.items.len > 0) {
+            s.ctx.input.ops = s.pending_ops.items;
+            if (s.ctx.focused_text) |field| s.ctx.input.ops_field = field.id;
+        }
+        const theme = s.currentTheme();
+        const wrapped_view: ui.View = .{ .ptr = s, .build = build, .after_frame = afterBuild };
+        const result = frames.run(&s.ctx, wrapped_view, &s.text, &s.instances, s.size, s.scale, theme, dt, time - s.start_time);
         s.clearPendingInput();
-        if (!std.meta.eql(theme, s.ctx.theme_chosen orelse s.theme)) s.dirty = true;
+        if (!std.meta.eql(theme, s.currentTheme())) s.dirty = true;
+        const look: PageTheme = .{
+            .dark = s.ctx.theme.dark,
+            .background = pageBackground(&s.ctx),
+        };
+        if (!std.meta.eql(s.last_page_theme, @as(?PageTheme, look))) {
+            s.last_page_theme = look;
+            const color = look.background;
+            page_theme(look.dark, color.r, color.g, color.b, color.a);
+        }
         const after_start = now_ms();
         if (s.after_frame) |f| if (f(s.after_frame_ctx, s)) {
             s.dirty = true;
         };
         const after_ms = now_ms() - after_start;
-        s.renderer.before_encode = s.before_encode;
-        s.renderer.gradients = s.ctx.gradients.items;
-        s.renderer.textures = s.ctx.textures.items;
-        s.renderer.sync(s.text.mask(), s.text.atlas.generation, s.text.images.pictures(), s.text.images.generation);
         const width: u32 = @intFromFloat(@round(s.size.w * s.scale));
         const height: u32 = @intFromFloat(@round(s.size.h * s.scale));
         const encode_start = now_ms();
-        s.renderer.drawCanvas(s.instances.items, s.size, s.scale, s.ctx.theme.background, width, height, time - s.start_time);
+        if (s.renderer) |*renderer| {
+            renderer.before_encode = s.before_encode;
+            renderer.gradients = s.ctx.gradients.items;
+            renderer.textures = s.ctx.textures.items;
+            renderer.sync(s.text.mask(), s.text.atlas.generation, s.text.images.pictures(), s.text.images.generation);
+            renderer.drawCanvas(s.instances.items, s.size, s.scale, canvasBackdrop(s.ctx.theme.background), width, height, time - s.start_time);
+        } else {
+            s.drawCpu(width, height);
+        }
         if (s.frame_log) |*log| s.last_record = @intCast(log.append(.{
             .t = time,
             .kind = .input,
@@ -161,19 +256,91 @@ pub const Surface = struct {
             .atlas_reset = s.text.atlas.reset_during_frame,
             .animating = s.ctx.animating,
         }));
+        @import("interaction.zig").publish(s);
         s.frame_count +%= 1;
-        const more = s.dirty or s.ctx.animating or result.hot_changed or s.ctx.time_driven == .fast;
-        if (!more) {
-            s.last_time = 0;
-            if (s.ctx.frame_in) |delay| request_after(delay * 1000) else if (s.ctx.time_driven == .slow) request_after(1000.0 / 24.0);
+        // A hidden tab's animation frames stop of themselves.
+        const next = @import("../ui/next_frame.zig").after(s.dirty or s.ctx.animating or result.hot_changed, s.ctx.frame_in, s.ctx.time_driven, true);
+        if (next != .beat) s.last_time = 0;
+        if (next == .later) request_after(next.later * 1000);
+        return next == .beat;
+    }
+
+    const PageTheme = struct { dark: bool, background: ui.Color };
+
+    fn canvasBackdrop(background: ui.Color) ui.Color {
+        // The browser presents an opaque canvas. Both backends treat a
+        // nonzero clear alpha as opaque and a transparent clear as black.
+        if (background.a == 0) return .black;
+        var opaque_color = background;
+        opaque_color.a = 1;
+        return opaque_color;
+    }
+
+    fn pageBackground(c: *const ui.Context) ui.Color {
+        const backdrop = canvasBackdrop(c.theme.background);
+        if (c.nodes.items.len == 0) return backdrop;
+        const root = c.nodes.items[0].style.background orelse return backdrop;
+        var color = backdrop.mix(root, root.a);
+        color.a = 1;
+        return color;
+    }
+
+    fn currentTheme(s: *const Surface) ui.Theme {
+        return s.theme_override orelse s.ctx.theme_chosen orelse s.theme;
+    }
+
+    fn build(ptr: *anyopaque, c: *ui.Context) void {
+        const s: *Surface = @ptrCast(@alignCast(ptr));
+        s.files.buttons.clearRetainingCapacity();
+        s.view.build(s.view.ptr, c);
+    }
+
+    fn afterBuild(ptr: *anyopaque, c: *ui.Context) void {
+        const s: *Surface = @ptrCast(@alignCast(ptr));
+        if (s.view.after_frame) |after| after(s.view.ptr, c);
+    }
+
+    fn drawCpu(s: *Surface, width: u32, height: u32) void {
+        const count = @as(u64, width) * height;
+        if (count == 0 or count > 4096 * 4096) return;
+        s.pixels.resize(s.gpa, @as(usize, @intCast(count)) * 4) catch return;
+        var pictures = s.text.images.pictures();
+        pictures.textures = s.ctx.textures.items;
+        pictures.gradients = s.ctx.gradients.items;
+        const raster = @import("../ui/raster.zig");
+        raster.time = @floatCast(s.ctx.time);
+        raster.draw(.{
+            .bytes = s.pixels.items,
+            .width = width,
+            .height = height,
+        }, s.instances.items, s.text.mask(), pictures, s.scale, canvasBackdrop(s.ctx.theme.background));
+        // Canvas 2D takes RGBA; swapping here is far cheaper than in JS.
+        const px = s.pixels.items;
+        var i: usize = 0;
+        while (i < px.len) : (i += 4) {
+            std.mem.swap(u8, &px[i], &px[i + 2]);
+            px[i + 3] = 255;
         }
-        return more;
+        present_cpu(s.pixels.items.ptr, width, height);
     }
 
     pub fn setDevice(s: *Surface) !void {
-        s.renderer.deinit();
-        s.renderer = try .init();
+        const next = try webgpu.Renderer.init();
+        if (s.renderer) |*renderer| renderer.deinit();
+        s.renderer = next;
+        if (s.renderer) |*renderer| s.text.images.sink = .{ .ctx = renderer, .upload = webgpu.Renderer.uploadImage };
         s.text.images.invalidateAtlas();
+        s.lost = false;
+        s.requestFrame();
+    }
+
+    pub fn useCpu(s: *Surface) void {
+        s.text.images.sink = null;
+        if (s.renderer) |*renderer| renderer.deinit();
+        s.renderer = null;
+        s.text.images.invalidateAtlas();
+        s.ctx.retain.scroll_scene_ok = false;
+        s.last_time = 0;
         s.lost = false;
         s.requestFrame();
     }
@@ -191,7 +358,9 @@ pub const Surface = struct {
         s.pending_chars.deinit(s.gpa);
         s.pending_text.deinit(s.gpa);
         s.scratch.deinit(s.gpa);
-        s.renderer.deinit();
+        if (s.renderer) |*renderer| renderer.deinit();
+        s.pixels.deinit(s.gpa);
+        s.files.deinit(s.gpa);
         s.instances.deinit(s.gpa);
         s.ctx.deinit();
         s.text.deinit();
@@ -199,10 +368,14 @@ pub const Surface = struct {
     }
 };
 
+/// The theme for the browser's `prefers-color-scheme`: dark or light.
+fn systemTheme() ui.Theme {
+    return if (prefers_dark()) ui.Theme.dark_theme else ui.Theme.light;
+}
+
 /// Mount one view. Its state must outlive the surface; `run` preserves main's
 /// stack by unwinding to JavaScript without running Zig's deferred teardown.
 pub fn mount(view: ui.View, options: Options) !*Surface {
-    _ = SurfaceExports;
     if (active != null) return error.AlreadyMounted;
     const s = try options.allocator.create(Surface);
     errdefer options.allocator.destroy(s);
@@ -211,14 +384,16 @@ pub fn mount(view: ui.View, options: Options) !*Surface {
         .ctx = undefined,
         .text = .init(options.allocator),
         .view = view,
-        .renderer = try .init(),
+        .renderer = if (cpu_backend()) null else try webgpu.Renderer.init(),
         .size = .{ .w = options.width, .h = options.height },
         .scale = options.scale,
-        .theme = options.theme,
+        .theme = options.theme orelse systemTheme(),
+        .theme_override = options.theme,
         .start_time = now_ms() / 1000,
     };
     s.ctx = .init(s.gpa, &s.text);
-    s.text.images.sink = .{ .ctx = &s.renderer, .upload = webgpu.Renderer.uploadImage };
+    if (options.browser_glyphs) s.text.fallback_glyphs = browser_glyphs;
+    if (s.renderer) |*renderer| s.text.images.sink = .{ .ctx = renderer, .upload = webgpu.Renderer.uploadImage };
     s.ctx.waker = .{ .ctx = s, .wake = wake };
     s.ctx.clipboard = .{ .ctx = s, .write = writeClipboard };
     active = s;

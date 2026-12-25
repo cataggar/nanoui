@@ -29,21 +29,14 @@ const mac = @import("builtin").os.tag == .macos;
 
 /// The finger's dot: where it is, and how far it has faded once lifted.
 const Dot = struct { at: types.Point, fade: f32 = 0, lifted: bool = false };
-var dot: ?Dot = null;
+/// The runtime library plays the script, and an app's own redraw paints too.
+const dot = @import("rt_state.zig").Shared(?Dot, "play_dot", null).get;
 
 const away: types.Point = .{ .x = -1e6, .y = -1e6 };
 
-/// Plays `steps` in `app`'s first window once it has drawn.
-pub fn start(app: anytype, steps: []const u8) void {
-    const P = Player(@TypeOf(app.*));
-    const p = app.gpa.create(P) catch return;
-    p.* = .{ .app = app, .steps = std.mem.splitScalar(u8, steps, ';') };
-    after(0.5, p, P.begin);
-}
-
 /// The dot over a frame's instances, while there is one.
 pub fn paint(gpa: std.mem.Allocator, out: *std.ArrayList(gpu.Instance)) void {
-    const d = dot orelse return;
+    const d = dot().* orelse return;
     const r: f32 = 22 * (1 + 0.35 * d.fade);
     const a = 1 - d.fade;
     out.append(gpa, .{
@@ -119,19 +112,15 @@ fn menuKey(key: []const u8) void {
     _ = objc.msg(objc.BOOL, menu, "performKeyEquivalent:", .{ev});
 }
 
-fn after(seconds: f64, p: anytype, comptime f: fn (@TypeOf(p)) void) void {
-    const Wrap = struct {
-        fn run(ctx: ?*anyopaque) callconv(.c) void {
-            f(@ptrCast(@alignCast(ctx)));
-        }
-    };
-    objc.dispatchAfter(@intFromFloat(seconds * std.time.ns_per_s), p, Wrap.run);
-}
-
-fn Player(comptime App: type) type {
+pub fn Player(comptime App: type) type {
     return struct {
         const P = @This();
 
+        // Playback and its dispatch callbacks run on the main thread.
+        var active: ?*P = null;
+        var last_id: usize = 0;
+
+        id: usize,
         app: *App,
         steps: std.mem.SplitIterator(u8, .scalar),
         /// Where the finger is: a scroll starts there.
@@ -143,6 +132,34 @@ fn Player(comptime App: type) type {
         scroll_t: f32 = 0,
         scroll_done: f32 = 0,
         scroll_at: types.Point = .{},
+
+        /// Play in the app's first window once it has drawn.
+        pub fn start(p: *P, app: *App, steps: []const u8) void {
+            std.debug.assert(active == null);
+            last_id += 1;
+            p.* = .{ .id = last_id, .app = app, .steps = std.mem.splitScalar(u8, steps, ';') };
+            active = p;
+            after(0.5, p, begin);
+        }
+
+        /// The event loop ended. Queued callbacks must no longer reach this player.
+        pub fn stop(p: *P) void {
+            std.debug.assert(active == p);
+            active = null;
+            dot().* = null;
+        }
+
+        fn after(seconds: f64, p: *P, comptime f: fn (*P) void) void {
+            const Wrap = struct {
+                fn run(ctx: ?*anyopaque) callconv(.c) void {
+                    const player = active orelse return;
+                    if (player.id == @intFromPtr(ctx)) f(player);
+                }
+            };
+            // dispatch_after cannot take back queued work. Carry its id so a
+            // callback finds neither a retired player nor a newer run's player.
+            objc.dispatchAfter(@intFromFloat(seconds * std.time.ns_per_s), @ptrFromInt(p.id), Wrap.run);
+        }
 
         /// The first window's surface, once it has drawn a frame.
         fn surface(p: *P) ?*SurfaceOf(App) {
@@ -166,7 +183,7 @@ fn Player(comptime App: type) type {
             if (std.mem.eql(u8, op, "tap") or std.mem.eql(u8, op, "click")) {
                 const at = find(s, arg) orelse return p.missing(step);
                 p.finger = at;
-                dot = .{ .at = at };
+                dot().* = .{ .at = at };
                 s.ctx.input.mouse = at;
                 s.ctx.updateHot();
                 s.ctx.input.click_count = 1;
@@ -188,7 +205,7 @@ fn Player(comptime App: type) type {
                 p.scroll_t = 0;
                 p.scroll_done = 0;
                 p.scroll_at = p.finger orelse .{ .x = s.ctx.size.w / 2, .y = s.ctx.size.h * 0.6 };
-                dot = .{ .at = p.scroll_at };
+                dot().* = .{ .at = p.scroll_at };
                 p.scrollStep();
             } else if (mac and std.mem.eql(u8, op, "drag")) {
                 const x = std.mem.indexOfScalar(u8, arg, 'x') orelse return p.missing(step);
@@ -259,7 +276,7 @@ fn Player(comptime App: type) type {
             const wheel = !moved_box and s.ctx.wants_wheel;
             if (wheel) s.ctx.input.scroll.y += to - p.scroll_done;
             p.scroll_done = to;
-            if (dot) |*d| d.at = .{ .x = p.scroll_at.x, .y = p.scroll_at.y + to };
+            if (dot().*) |*d| d.at = .{ .x = p.scroll_at.x, .y = p.scroll_at.y + to };
             s.frame();
             // A wheel's pointer stays where it is; only a finger lifts.
             if (!wheel) s.ctx.input.mouse = away;
@@ -273,18 +290,18 @@ fn Player(comptime App: type) type {
 
         /// The dot fades away, a frame at a time.
         fn lift(p: *P) void {
-            if (dot) |*d| d.lifted = true;
+            if (dot().*) |*d| d.lifted = true;
             fadeStep(p);
         }
 
         fn fadeStep(p: *P) void {
-            const d = if (dot) |*d| d else return;
+            const d = if (dot().*) |*d| d else return;
             // Pressed again meanwhile: that dot isn't fading.
             if (!d.lifted) return;
             d.fade += 1.0 / 15.0;
-            if (d.fade >= 1) dot = null;
+            if (d.fade >= 1) dot().* = null;
             if (p.surface()) |s| s.frame();
-            if (dot != null) after(1.0 / 60.0, p, fadeStep);
+            if (dot().* != null) after(1.0 / 60.0, p, fadeStep);
         }
     };
 }

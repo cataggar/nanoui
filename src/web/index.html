@@ -1,21 +1,32 @@
 <!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>nanoui · WebGPU counter</title>
-<style>html,body{margin:0;width:100%;height:100%;background:#fafafa}canvas{display:block;width:100%;height:100%;touch-action:none}p{font:16px system-ui;padding:24px}</style>
+<title>nanoui · counter</title>
+<style>:root{color-scheme:light dark}html,body{margin:0;width:100%;height:100%;background:var(--nanoui-background,#f5f5f7)}canvas{display:block;width:100%;height:100%;touch-action:none}p{font:16px system-ui;padding:24px}@media (prefers-color-scheme:dark){html,body{background:var(--nanoui-background,#1c1c1e)}}</style>
 <canvas id="canvas" aria-label="nanoui counter"></canvas>
 <script type="module">
 import { start } from './nanoui.js';
 const params = new URLSearchParams(location.search);
 try {
+  const canvas = document.querySelector('canvas');
+  const gallery = params.get('app') === 'gallery';
+  if (gallery) {
+    document.title = 'nanoui · Gallery';
+    canvas.tabIndex = 0;
+    canvas.setAttribute('aria-label', 'nanoui Gallery');
+  }
   window.nanoui = await start({
-    canvas: document.querySelector('canvas'),
-    url: `./${params.get('app') === 'gallery' ? 'gallery' : 'counter'}.wasm`,
+    canvas,
+    url: gallery ? './gallery.wasm' : './counter.wasm',
     gpu: params.get('gpu') ?? 'auto',
+    cpu: params.has('cpu'),
+    cpuFallback: params.has('fallback'),
     ime: params.get('ime') ?? 'auto',
+    semantics: params.has('semantics'),
+    themeRoot: document.documentElement,
     onError: console.error,
   });
 } catch (error) {
-  document.body.replaceChildren(Object.assign(document.createElement('p'),{textContent:error.message}));
+  document.body.replaceChildren(Object.assign(document.createElement('p'), { textContent: error.message }));
   console.error(error);
 }
 </script></html>

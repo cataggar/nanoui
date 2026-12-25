@@ -356,7 +356,7 @@ fn solve(c: *Context, index: u32, avail_w: f32, avail_h: ?f32, is_arrange: bool)
             _ = ensureMeasured(c, it, target_w, !is_arrange);
         }
         if (c.node(it.node).flexible and c.node(it.node).style.width != .px) {
-            const ref_w = if (is_arrange) c.node(it.node).measured.w else it.measured_avail_w;
+            const ref_w = if (is_arrange) layout.widthForHeight(c.node(it.node)) else it.measured_avail_w;
             if (@abs(target_w - ref_w) > 0.5) {
                 it.size = layout.measure(c, it.node, target_w);
                 it.measured_avail_w = target_w;

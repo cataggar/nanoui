@@ -20,9 +20,9 @@ const EditState = ctx_mod.EditState;
 /// as long as they grow: `deinit` frees them.
 pub const TextBuffer = struct {
     buf: std.ArrayList(u8) = .empty,
-    /// Where the caret goes in the next frame, after the app set the text.
+    /// UTF-8 byte offset for the next frame, clamped to a scalar boundary.
     want_caret: ?usize = null,
-    /// The selection (anchor, caret) the next frame applies, as `want_caret`.
+    /// The next selection (anchor, caret), both byte offsets as in `want_caret`.
     want_selection: ?[2]usize = null,
     /// The box id this buffer was last built under, so focus, caret and undo
     /// survive when a parent container is added or removed around the field.
@@ -79,66 +79,28 @@ pub const TextBuffer = struct {
     }
 };
 
+const graphemeRange = @import("text_selection.zig").graphemeRange;
+const backspaceStart = @import("text_selection.zig").backspaceStart;
+
 pub fn prevBoundary(s: []const u8, i: usize) usize {
-    if (i == 0) return 0;
-    var j = i - 1;
-    while (j > 0 and (s[j] & 0xc0) == 0x80) j -= 1;
-    return j;
+    const at = @min(s.len, i);
+    return if (at == 0) 0 else graphemeRange(s, at - 1)[0];
 }
 
 pub fn nextBoundary(s: []const u8, i: usize) usize {
-    if (i >= s.len) return s.len;
-    return @min(s.len, i + utf8.seqLen(s[i]));
+    return graphemeRange(s, i)[1];
 }
 
 const textedit = @import("textedit.zig");
 const prevWord = textedit.prevWord;
 const nextWord = textedit.nextWord;
 
-pub const Options = struct {
-    placeholder: []const u8 = "",
-    width: types.Length = .{ .px = 240 },
-    size: f32 = 14,
-    weight: types.Weight = .regular,
-    mono: bool = false,
-    /// Shows bullets instead of the text, and keeps it off the clipboard.
-    password: bool = false,
-    /// Text that would follow what is typed, drawn faintly after it, as a
-    /// shell's autosuggestion: → (or End) at the end of the text takes it.
-    suggestion: []const u8 = "",
-    /// No box of its own (border, fill, focus ring): for a field inside a
-    /// larger frame, as a chat composer.
-    bare: bool = false,
-    /// The editing keys: the system's, Emacs's or Vim's (keymap.zig).
-    keys: keymap.Keymap = .system,
-    /// The selection's fill (the accent at .28 when null) and the caret's
-    /// color (the accent).
-    selection_color: ?types.Color = null,
-    caret_color: ?types.Color = null,
-    /// The caret's shape; the default is a 1.5-point hairline.
-    caret: Caret = .{},
-    /// The typed text's color (the theme's text when null).
-    color: ?types.Color = null,
-    /// Gaining the focus selects all the text, as an address field.
-    select_all_on_focus: bool = false,
-    /// Wraps, and grows to `max_lines` before it scrolls; Shift-Return
-    /// (or Option-Return) starts a new line, Return still submits.
-    multiline: bool = false,
-    max_lines: u16 = 8,
-    /// Its lines' height in points (`TextStyle.line_height`); 0 is the font's.
-    line_height: f32 = 0,
-    /// The placeholder's color; the theme's muted text if null.
-    placeholder_color: ?types.Color = null,
-    /// What typed, pasted or composed-and-committed text keeps: each code
-    /// point mapped (a full-width digit to ASCII) or dropped (null), before
-    /// it reaches the text or the undo history. A key it drops entirely
-    /// leaves the selection alone; a dropped composition is still taken
-    /// out. A timecode field's digits, a number field's.
-    filter: ?*const fn (cp: u21) ?u21 = null,
-};
+const options = @import("textfield_options.zig");
+pub const Options = options.Options;
+pub const Result = options.Result;
 
 /// `t` through `filter`, into `out` (truncated to it).
-fn filtered(filter: *const fn (u21) ?u21, t: []const u8, out: []u8) []const u8 {
+pub fn filtered(filter: *const fn (u21) ?u21, t: []const u8, out: []u8) []const u8 {
     var n: usize = 0;
     var it = (std.unicode.Utf8View.init(t) catch return "").iterator();
     while (it.nextCodepoint()) |cp| {
@@ -151,26 +113,6 @@ fn filtered(filter: *const fn (u21) ?u21, t: []const u8, out: []u8) []const u8 {
     }
     return out[0..n];
 }
-
-pub const Result = struct {
-    changed: bool = false,
-    /// Return was pressed.
-    submitted: bool = false,
-    focused: bool = false,
-    /// The suggestion was taken into the text.
-    accepted: bool = false,
-    /// The caret's byte offset after this frame's edits.
-    caret: usize = 0,
-    /// Vim's normal mode is on, and visual mode in it (for a mode indicator).
-    vim_normal: bool = false,
-    vim_visual: bool = false,
-    /// Vim's j and k in normal mode: -1 back through history, 1 forward.
-    history: i8 = 0,
-    /// The caret's line as drawn, of how many (one, unless multiline): an
-    /// app's ↑ on the first or ↓ on the last goes to its history.
-    line: usize = 0,
-    lines: usize = 1,
-};
 
 /// Applies one text input operation to the buffer and its editing state.
 pub fn apply(buffer: *TextBuffer, e: *EditState, op: ctx_mod.TextOp, opts: Options, clip: ctx_mod.Clipboard, result: *Result) void {
@@ -206,19 +148,22 @@ pub fn apply(buffer: *TextBuffer, e: *EditState, op: ctx_mod.TextOp, opts: Optio
             result.changed = true;
         },
         .set_marked => |m| {
+            if (password) return;
             const range = e.marked orelse .{ lo, hi };
             const n = buffer.replace(range[0], range[1], m.text);
             e.marked = if (n == 0) null else .{ range[0], range[0] + n };
-            e.caret = range[0] + @min(m.sel_start + m.sel_len, n);
-            e.anchor = range[0] + @min(m.sel_start, n);
+            const marked = buffer.text()[range[0]..][0..n];
+            e.caret = range[0] + utf8.floorBoundary(marked, m.sel_start +| m.sel_len);
+            e.anchor = range[0] + utf8.floorBoundary(marked, m.sel_start);
             result.changed = true;
         },
         .unmark => e.marked = null,
         .select => |r| {
-            e.anchor = @min(r.anchor, s.len);
-            e.caret = @min(r.caret, s.len);
+            e.anchor = utf8.floorBoundary(s, r.anchor);
+            e.caret = utf8.floorBoundary(s, r.caret);
             e.marked = null;
         },
+        .replace_range => |rep| @import("text_services.zig").applyReplacement(buffer, e, rep, opts.filter, password, result),
         .command => |cmd| {
             const collapse = struct {
                 fn to(st: *EditState, at: usize) void {
@@ -227,27 +172,55 @@ pub fn apply(buffer: *TextBuffer, e: *EditState, op: ctx_mod.TextOp, opts: Optio
                 }
             }.to;
             switch (cmd) {
-                .delete_backward, .delete_word_backward, .delete_to_line_start => {
+                .delete_word_backward, .delete_word_forward => {
+                    const lower = graphemeRange(s, lo)[0];
+                    const upper_cluster = graphemeRange(s, hi);
+                    const upper = if (hi == upper_cluster[0]) hi else upper_cluster[1];
+                    const range = if (hi > lo)
+                        [2]usize{ lower, upper }
+                    else if (cmd == .delete_word_backward)
+                        [2]usize{ prevWord(s, upper), upper }
+                    else
+                        [2]usize{ lower, nextWord(s, lower) };
+                    if (range[0] == range[1]) return;
+                    buffer.remove(range[0], range[1]);
+                    collapse(e, range[0]);
+                    result.changed = true;
+                },
+                .delete_backward, .delete_to_line_start => {
                     if (hi > lo) {
                         buffer.remove(lo, hi);
                         collapse(e, lo);
                     } else if (e.caret > 0) {
                         const from = switch (cmd) {
-                            .delete_word_backward => prevWord(s, e.caret),
-                            .delete_to_line_start => if (line_start == e.caret and e.caret > 0) e.caret - 1 else line_start,
-                            else => prevBoundary(s, e.caret),
+                            .delete_to_line_start => if (line_start == e.caret) e.caret - 1 else line_start,
+                            else => backspaceStart(s, e.caret),
                         };
                         buffer.remove(from, e.caret);
                         collapse(e, from);
                     } else return;
                     result.changed = true;
                 },
-                .delete_word_forward, .delete_to_line_end => {
+                .delete_to_paragraph_start => {
+                    if (hi > lo) {
+                        buffer.remove(lo, hi);
+                        collapse(e, lo);
+                    } else {
+                        const start = keymap.lineStart(s, e.caret);
+                        if (start < e.caret) {
+                            buffer.remove(start, e.caret);
+                            collapse(e, start);
+                        } else return;
+                    }
+                    result.changed = true;
+                },
+                .delete_to_line_end, .delete_to_paragraph_end => {
                     if (hi > lo) {
                         buffer.remove(lo, hi);
                         collapse(e, lo);
                     } else if (e.caret < s.len) {
-                        const to = if (cmd == .delete_word_forward) nextWord(s, e.caret) else if (line_end == e.caret) e.caret + 1 else line_end;
+                        const end = if (cmd == .delete_to_paragraph_end) keymap.lineEnd(s, e.caret) else line_end;
+                        const to = if (end == e.caret) e.caret + 1 else end;
                         buffer.remove(e.caret, to);
                     } else return;
                     result.changed = true;
@@ -257,7 +230,9 @@ pub fn apply(buffer: *TextBuffer, e: *EditState, op: ctx_mod.TextOp, opts: Optio
                         buffer.remove(lo, hi);
                         collapse(e, lo);
                     } else if (e.caret < s.len) {
-                        buffer.remove(e.caret, nextBoundary(s, e.caret));
+                        // From the caret to the end of its cluster.
+                        buffer.remove(e.caret, graphemeRange(s, e.caret)[1]);
+                        collapse(e, e.caret);
                     } else return;
                     result.changed = true;
                 },
@@ -278,6 +253,18 @@ pub fn apply(buffer: *TextBuffer, e: *EditState, op: ctx_mod.TextOp, opts: Optio
                 .select_word_right => e.caret = nextWord(s, e.caret),
                 .select_line_start => e.caret = line_start,
                 .select_line_end => e.caret = line_end,
+                .move_paragraph_start => collapse(e, keymap.lineStart(s, lo)),
+                .move_paragraph_end => collapse(e, keymap.lineEnd(s, hi)),
+                .move_paragraph_backward => collapse(e, if (hi > lo) keymap.lineStart(s, lo) else textedit.paragraphBackward(s, e.caret)),
+                .move_paragraph_forward => collapse(e, if (hi > lo) keymap.lineEnd(s, hi) else textedit.paragraphForward(s, e.caret)),
+                .select_paragraph_start => e.caret = keymap.lineStart(s, e.caret),
+                .select_paragraph_end => e.caret = keymap.lineEnd(s, e.caret),
+                .select_paragraph_backward => e.caret = textedit.paragraphBackward(s, e.caret),
+                .select_paragraph_forward => e.caret = textedit.paragraphForward(s, e.caret),
+                .move_doc_start => collapse(e, 0),
+                .move_doc_end => collapse(e, s.len),
+                .select_doc_start => e.caret = 0,
+                .select_doc_end => e.caret = s.len,
                 .select_all => {
                     e.anchor = 0;
                     e.caret = s.len;
@@ -290,7 +277,7 @@ pub fn apply(buffer: *TextBuffer, e: *EditState, op: ctx_mod.TextOp, opts: Optio
                 } else {
                     result.submitted = true;
                 },
-                .insert_tab, .cancel => {},
+                .insert_tab, .insert_backtab, .cancel => {},
                 .copy, .cut => {
                     if (hi == lo or password) return;
                     clip.write(clip.ctx, s[lo..hi]);
@@ -326,10 +313,13 @@ pub fn textField(c: *Context, buffer: *TextBuffer, opts: Options) Result {
         .clip = true,
     }, null);
     defer c.end();
-    rehome(c, buffer, c.node(i).id);
+    textedit.rehome(c, buffer, c.node(i).id);
     var it = c.interact(i, .{ .focusable = true, .text = true });
     // A password is drawn as bullets; a screen reader isn't told it either.
-    c.addA11y(i, .text_field, opts.placeholder, if (opts.password) "" else buffer.text(), it.focused, true);
+    const a11y_index = c.a11y_items.items.len;
+    c.addA11y(i, .text_field, if (opts.label.len > 0) opts.label else opts.placeholder, if (opts.password) "" else buffer.text(), it.focused, true);
+    if (c.a11y_items.items.len > a11y_index) c.a11y_items.items[a11y_index].password = opts.password;
+    const given_focus = buffer.want_focus and !it.focused;
     if (buffer.want_focus) {
         buffer.want_focus = false;
         c.focus = it.id;
@@ -350,7 +340,14 @@ pub fn textField(c: *Context, buffer: *TextBuffer, opts: Options) Result {
     }
     var result: Result = .{ .focused = it.focused };
     const requested = buffer.want_caret != null or buffer.want_selection != null;
-    const e = editState(c, it.id, buffer) orelse return result;
+    const e = textedit.editState(c, it.id, buffer) orelse return result;
+    // A field that became a password drops an input method's draft: it is not
+    // the password's text. (Password fields take no new drafts: `apply`.)
+    if (opts.password) if (e.marked) |m| {
+        keymap.replace(buffer, e, m[0], m[1], "", m[0], &result);
+        e.marked = null;
+    };
+    if (given_focus) e.unfocus();
     const wrap_w: f32 = if (it.rect) |r| @max(1, r.w - 2 * pad_x) else 1e6;
     const lh_ = c.text.lineHeight(style);
     if (multi) if (c.scroll.get(it.id)) |v| {
@@ -370,40 +367,30 @@ pub fn textField(c: *Context, buffer: *TextBuffer, opts: Options) Result {
 
     if (it.right_clicked) c.text_menu = true;
     if (it.focused) {
+        c.input.takeKeys(it.id);
         const prev_caret = e.caret;
         const was_focused = e.had_focus;
         if (it.rect) |r| {
-            const local_x = c.input.mouse.x - r.x - pad_x + e.scroll_x;
+            const local_x = c.input.mouse.x - r.x - pad_x + if (multi) 0 else e.scroll_x;
             const local_y = c.input.mouse.y - r.y - pad_y + e.scroll_y;
-            if (multi and ((c.input.pressed and c.input.button == .left and !c.input.ctrl and it.hovered) or (e.selecting and c.input.down))) {
-                const at = lines_mod.indexAtPoint(c, buffer.text(), style, lines_mod.layout(c, buffer.text(), style, wrap_w), c.input.mouse.x - r.x - pad_x, local_y, lh_);
-                e.caret = at;
-                if (c.input.pressed) {
-                    if (!c.input.shift) e.anchor = at;
-                    if (c.input.click_count >= 2) {
-                        e.anchor = prevWord(buffer.text(), at);
-                        e.caret = nextWord(buffer.text(), at);
-                    }
-                    e.marked = null;
-                    c.selection.blocked = true;
-                    e.selecting = true;
-                }
-            } else if (c.input.pressed and c.input.button == .left and !c.input.ctrl and it.hovered) {
-                const idx = c.text.indexAt(shownOf(buffer.text(), opts.password, bullets), style, local_x);
-                const at = if (opts.password) lines_mod.byteOfCodepoint(buffer.text(), idx / 3) else idx;
-                textedit.pointerSelect(c, e, buffer.text(), at, false);
-            } else if (e.selecting and c.input.down) {
-                const idx = c.text.indexAt(shownOf(buffer.text(), opts.password, bullets), style, local_x);
-                const at = if (opts.password) lines_mod.byteOfCodepoint(buffer.text(), idx / 3) else idx;
-                textedit.pointerDrag(c, e, buffer.text(), at, false);
+            const pressed = c.input.pressed and c.input.button == .left and !c.input.ctrl and it.hovered;
+            if (pressed or (e.selecting and c.input.down)) {
+                const word = if (pressed) c.input.click_count == 2 else c.select_granularity == .word;
+                const at = if (multi)
+                    lines_mod.indexAtPoint(c, buffer.text(), style, lines_mod.layout(c, buffer.text(), style, wrap_w), local_x, local_y, lh_, word)
+                else blk: {
+                    const idx = textedit.pointerIndex(c, shownOf(buffer.text(), opts.password, bullets), style, local_x, word);
+                    break :blk if (opts.password) lines_mod.byteOfCodepoint(buffer.text(), idx / 3) else idx;
+                };
+                if (pressed) textedit.pointerSelect(c, e, buffer.text(), at, multi) else textedit.pointerDrag(c, e, buffer.text(), at, multi);
             }
             if (!c.input.down) e.selecting = false;
         }
-        focusSelect(c, e, opts.select_all_on_focus, buffer.text().len);
-        e.undo.begin(buffer.text(), e.caret);
+        textedit.focusSelect(c, e, opts.select_all_on_focus, buffer.text().len);
+        e.undo.begin(c.gpa, buffer.text(), e.caret);
         var took: keymap.Took = if (opts.keys != .system) keymap.handle(c, buffer, e, opts, &result) else .{};
         if (!took.key and textedit.handleUndoShortcuts(c, buffer, e, &result)) took.key = true;
-        for (c.input.ops) |op_in| {
+        for (c.input.opsFor(it.id)) |op_in| {
             if (took.text and op_in == .insert) continue;
             var op = op_in;
             if (multi and op == .command) switch (op.command) {
@@ -422,8 +409,8 @@ pub fn textField(c: *Context, buffer: *TextBuffer, opts: Options) Result {
                 else => {},
             };
             if (op == .command and op.command == .cancel) c.focus = 0;
-            if (op == .command and op.command == .insert_tab) {
-                c.focusCycle(c.input.shift);
+            if (op == .command and (op.command == .insert_tab or op.command == .insert_backtab)) {
+                c.focusCycle(c.input.shift or op.command == .insert_backtab);
                 continue;
             }
             // Copy with a selection here is the field's; else the page's.
@@ -451,11 +438,7 @@ pub fn textField(c: *Context, buffer: *TextBuffer, opts: Options) Result {
             c.changed = true;
             e.marked = null;
         }
-    } else {
-        e.marked = null;
-        e.selecting = false;
-        e.had_focus = false;
-    }
+    } else e.unfocus();
 
     const focused = it.focused and c.focus == it.id;
     result.focused = focused;
@@ -466,6 +449,8 @@ pub fn textField(c: *Context, buffer: *TextBuffer, opts: Options) Result {
     const caret_shown = textedit.caretShown(c, e, focused, edited, result.vim_normal);
     // Copy before the app can move the buffer or the input method asks.
     const s = c.alloc().dupe(u8, buffer.text()) catch buffer.text();
+    const marks = opts.spelling and !opts.password;
+    const miss = if (focused) @import("text_spell.zig").forField(c, it.id, s, marks) else &.{};
     if (multi) {
         const lines = lines_mod.layout(c, s, style, wrap_w);
         const rows: f32 = @floatFromInt(@max(1, @min(lines.len, opts.max_lines)));
@@ -474,7 +459,7 @@ pub fn textField(c: *Context, buffer: *TextBuffer, opts: Options) Result {
         // Past its most lines it scrolls: the wheel's, and a scrollbar.
         c.node(i).style.scroll = lines.len > opts.max_lines;
         const follow = result.changed or e.caret != caret_before[0] or e.anchor != caret_before[1] or s.len != caret_before[2];
-        const d = lines_mod.draw(c, s, e, style, lines, view_h, focused, follow, result.vim_normal, caret_shown, opts.placeholder, opts.placeholder_color orelse th.muted, opts.suggestion, opts.caret, opts.caret_color orelse th.accent);
+        const d = lines_mod.draw(c, it.id, s, e, style, lines, view_h, focused, follow, result.vim_normal, caret_shown, opts.placeholder, opts.placeholder_color orelse th.muted, opts.suggestion, opts.caret, opts.caret_color orelse th.accent, miss);
         c.scroll.put(c.gpa, it.id, e.scroll_y) catch {};
         result.line = d.line;
         result.lines = d.lines;
@@ -489,6 +474,10 @@ pub fn textField(c: *Context, buffer: *TextBuffer, opts: Options) Result {
                 .marked = e.marked,
                 .caret_rect = .{ .x = r.x + pad_x + d.caret.x, .y = r.y + pad_y + d.caret.y, .w = opts.caret.width, .h = lh_ },
                 .ends = if (e.caret != e.anchor) lines_mod.ends(c, s, style, lines, @min(e.caret, e.anchor), @max(e.caret, e.anchor), r.x + pad_x, r.y + pad_y - e.scroll_y, lh_) else null,
+                .style = lines_mod.drawn(style, opts.color orelse th.text),
+                .lines = .{ .lines = lines, .origin = .{ .x = r.x + pad_x, .y = r.y + pad_y - e.scroll_y }, .line_height = lh_, .caret_line = d.line },
+                .services = .{ .capabilities = .{ .mark_spelling = marks } },
+                .misspellings = miss,
             };
         }
         return result;
@@ -549,15 +538,14 @@ pub fn textField(c: *Context, buffer: *TextBuffer, opts: Options) Result {
             .marked = e.marked,
             .caret_rect = .{ .x = r.x + pad_x + caret_x - e.scroll_x, .y = r.y + (r.h - lh) / 2, .w = opts.caret.width, .h = lh },
             .clause_rect = clause,
-            .ends = if (hi > lo) .{
-                .{ .x = r.x + pad_x - e.scroll_x + c.text.caretX(shown, style, shownIndex(s, opts.password, lo)), .y = r.y + (r.h - lh) / 2, .w = 0, .h = lh },
-                .{ .x = r.x + pad_x - e.scroll_x + c.text.caretX(shown, style, shownIndex(s, opts.password, hi)), .y = r.y + (r.h - lh) / 2, .w = 0, .h = lh },
-            } else null,
+            .style = lines_mod.drawn(style, opts.color orelse th.text),
+            .lines = if (opts.password) null else lines_mod.single(c, s, .{ .x = r.x + pad_x - e.scroll_x, .y = r.y + (r.h - lh) / 2 }, lh),
+            // As `access_range` measures the published line.
+            .ends = if (hi > lo) lines_mod.ends(c, shown, style, &.{.{ .start = 0, .end = shown.len, .stop = shown.len }}, shownIndex(s, opts.password, lo), shownIndex(s, opts.password, hi), r.x + pad_x - e.scroll_x, r.y + (r.h - lh) / 2, lh) else null,
+            .services = .{ .capabilities = .{ .mark_spelling = marks } },
+            .misspellings = miss,
         };
+        @import("text_spell.zig").underlineShown(c, shown, style, e.scroll_x, lh - 1.5, miss);
     }
     return result;
 }
-
-pub const rehome = textedit.rehome;
-pub const editState = textedit.editState;
-pub const focusSelect = textedit.focusSelect;

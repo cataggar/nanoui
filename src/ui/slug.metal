@@ -1,4 +1,4 @@
-// Slug GPU quadratic Bezier vector glyph evaluation (`Kind.vector_text`, 13).
+// Slug GPU quadratic Bezier vector glyph evaluation (`Kind.vector_text`, 14).
 // Matches `src/ui/slug_store.zig` (`evalCoverage`) and `src/ui/slug.hlsl`.
 
 static uint slug_fetch(texture2d<uint, access::read> slug_tex, uint idx) {
