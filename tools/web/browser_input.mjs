@@ -127,6 +127,23 @@ export async function runWebGL2AndInputSuite(browser, baseUrl, comparePage) {
     await ctx.close();
   }
 
+  // A lost WebGPU device falls through to WebGL2 on a fresh canvas.
+  {
+    const ctx = await browser.newContext({ viewport: { width: 420, height: 300 }, deviceScaleFactor: 2 });
+    const page = await ctx.newPage();
+    await page.goto(`${baseUrl}/index.html?fallback`);
+    await page.waitForFunction(() => window.nanoui?.backend === "webgpu");
+    await page.evaluate(() => {
+      navigator.gpu.requestAdapter = async () => null;
+      window.nanoui.host.debugLoseDevice();
+    });
+    await page.waitForFunction(() => window.nanoui.backend === "webgl2");
+    await page.waitForFunction(() => window.nanoui.exports.nanoui_web_frames() > 0);
+    assert.ok((await comparePage(page)).mean < 0.05, "WebGPU device loss falls back to WebGL2");
+    await page.evaluate(() => window.nanoui.destroy());
+    await ctx.close();
+  }
+
   // 2. Gallery E2E: Keyboard, shortcuts, EditContext IME (CJK + surrogate pairs), password suppression, and clipboard.
   {
     const ctx = await browser.newContext({ viewport: { width: 900, height: 640 }, deviceScaleFactor: 2 });
@@ -285,10 +302,10 @@ export async function runWebGL2AndInputSuite(browser, baseUrl, comparePage) {
     assert.equal((await readFocusedField(page)).text, " world");
 
     await page.keyboard.press("Control+a");
-    await page.keyboard.press("Control+x");
+    await page.keyboard.press("ControlOrMeta+x");
     await waitNextFrame(page);
     assert.equal((await readFocusedField(page)).text, "");
-    await page.keyboard.press("Control+v");
+    await page.keyboard.press("ControlOrMeta+v");
     await page.waitForTimeout(100);
     await waitNextFrame(page);
     assert.equal((await readFocusedField(page)).text, " world", "Ctrl+V must paste once, never twice");

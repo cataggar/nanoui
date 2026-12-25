@@ -35,6 +35,12 @@ comptime {
     std.debug.assert(@sizeOf(Instance) == 192);
 }
 
+/// Whether `kind` is a glyph's: its `radius` and `border_width` are where its
+/// line fades out, and over how far, not a corner and a border.
+pub fn isText(kind: f32) bool {
+    return kind == Kind.text or kind == Kind.color_text or kind == Kind.vector_text;
+}
+
 /// Whether `i` carries a transform other than none.
 pub fn hasMatrix(i: *const Instance) bool {
     return i.m[0] != 1 or i.m[1] != 0 or i.m[2] != 0 or i.m[3] != 1 or i.mt[0] != 0 or i.mt[1] != 0;
@@ -96,10 +102,12 @@ pub const Kind = struct {
     /// A rounded box cut out of the frame (`ui.hole`), drawn as a quad's
     /// fill: what's under the frame (a map) shows there.
     pub const hole: f32 = 12;
+    /// A premultiplied color glyph from the BGRA image atlas on Apple hosts.
+    pub const color_text: f32 = 13;
     /// Analytic vector glyph (`slug_store.zig`): `border_color.xy` packs the
     /// 32-bit word offset (`lo16`, `hi16`), `uv` holds `[u0, v0, u1, v1]` in
     /// em-space (`y`-up), and `radius`/`border_width` carry truncation fade.
-    pub const vector_text: f32 = 13;
+    pub const vector_text: f32 = 14;
 };
 
 pub fn vectorGlyph(rect: [4]f32, uv: [4]f32, blob: u32, color: types.Color, clip: [4]f32) Instance {
@@ -146,11 +154,16 @@ test "scroll fade groups match nested ends without changing the instance ABI" {
 /// `xf[0]`, folded into one, applied about the pivot `xf[2..4]`. Null for
 /// every other instance.
 pub fn affine(i: *const Instance) ?[4]f32 {
+    return affineAt(i, i.xf[0]);
+}
+
+/// The same with the turn at `angle`: a spinning texture's, at a moment.
+pub fn affineAt(i: *const Instance, angle: f32) ?[4]f32 {
     if (i.kind != Kind.texture) return null;
     const m = i.border_color;
     if (m[0] == 0 and m[1] == 0 and m[2] == 0 and m[3] == 0) return null;
-    const ca = @cos(i.xf[0]);
-    const sa = @sin(i.xf[0]);
+    const ca = @cos(angle);
+    const sa = @sin(angle);
     // M · R, where R turns by the angle: [ca, -sa; sa, ca].
     return .{ m[0] * ca + m[1] * sa, -m[0] * sa + m[1] * ca, m[2] * ca + m[3] * sa, -m[2] * sa + m[3] * ca };
 }
@@ -191,7 +204,9 @@ pub const Texture = struct {
     /// An app's MTLTexture (made on `ui.metalDevice()`, filled in its own
     /// passes: `Surface.before_encode`), kept alive by the app until the
     /// frame is drawn. A float or sRGB one holds linear light and is
-    /// encoded for the display; any other is shown as its values are.
+    /// encoded for the display; any other is shown as its values are. One
+    /// with mipmaps, shown smaller than it is, is sampled from them (not
+    /// once the colour stage has run: its output has one level).
     mtl_texture: ?*anyopaque = null,
     /// Borrowed handles on the shared browser GPUDevice.
     web_texture: u32 = 0,

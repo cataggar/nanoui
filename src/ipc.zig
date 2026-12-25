@@ -39,11 +39,13 @@ pub fn ipc(comptime Window: type, comptime App: type) type {
             label: []const u8 = "",
             /// The URL of the document that sent the call, as the webview
             /// reports it with the message (WKWebView's frame request,
-            /// WebView2's message `Source`), so a page that navigated itself
-            /// is seen where it went. Absolute: the app's own assets are on
-            /// `origin` (`nanoui://localhost/code.html`). Only when the
-            /// webview gives none is it the URL the page was last told to
-            /// load, resolved the same way.
+            /// WebView2's message `Source`; on WebKitGTK the main frame's
+            /// own origin, with the view's path where that is the same
+            /// document's, and none for a subframe), so a page that
+            /// navigated itself is seen where it went. Absolute: the app's
+            /// own assets are on `origin` (`nanoui://localhost/code.html`).
+            /// Without an `ipc_policy`, a main-frame call the webview gives
+            /// none for uses the URL the page was last told to load.
             url: []const u8 = "",
 
             /// The scheme and host of `url` (`nanoui://localhost`,
@@ -57,18 +59,25 @@ pub fn ipc(comptime Window: type, comptime App: type) type {
         pub const Service = struct {
             name: []const u8,
             ctx: *anyopaque,
-            dispatch: *const fn (ctx: *anyopaque, call: *Call, method: []const u8, args: []const std.json.Value, out: *std.Io.Writer) anyerror!void,
+            /// Calls `method` and writes what it returns. Null when that
+            /// went well, and otherwise the error's name: in a macOS app
+            /// the caller is the runtime library (`rt.zig`), where the same
+            /// error has another number, so no error may cross here.
+            dispatch: *const fn (ctx: *anyopaque, call: *Call, method: []const u8, args: []const std.json.Value, out: *std.Io.Writer) ?[]const u8,
             client: tsgen.Service,
         };
 
         pub fn service(comptime T: type, ptr: *T) Service {
             const Impl = struct {
-                fn dispatch(ctx: *anyopaque, call: *Call, method: []const u8, args: []const std.json.Value, out: *std.Io.Writer) anyerror!void {
+                fn dispatch(ctx: *anyopaque, call: *Call, method: []const u8, args: []const std.json.Value, out: *std.Io.Writer) ?[]const u8 {
                     const self: *T = @ptrCast(@alignCast(ctx));
                     inline for (comptime tsgen.methodNames(T)) |name| {
-                        if (std.mem.eql(u8, method, name)) return invoke(T, name, self, call, args, out);
+                        if (std.mem.eql(u8, method, name)) {
+                            invoke(T, name, self, call, args, out) catch |err| return @errorName(err);
+                            return null;
+                        }
                     }
-                    return error.UnknownMethod;
+                    return "UnknownMethod";
                 }
             };
             return .{ .name = tsgen.shortName(T), .ctx = ptr, .dispatch = Impl.dispatch, .client = comptime tsgen.service(T) };
@@ -96,7 +105,8 @@ pub fn ipc(comptime Window: type, comptime App: type) type {
             if (args.len > next) return error.TooManyArguments;
             const result = @call(.auto, func, tuple);
             const value = if (@typeInfo(@TypeOf(result)) == .error_union) try result else result;
-            try writeJson(value, out);
+            // `out` is the caller's, and so is the number of its one error.
+            writeJson(value, out) catch return error.WriteFailed;
         }
 
         pub fn writeJson(value: anytype, out: *std.Io.Writer) !void {
@@ -175,14 +185,17 @@ pub fn ipc(comptime Window: type, comptime App: type) type {
         /// Handles one message from the window's page, on the main thread.
         pub fn handleMessage(window: *Window, body: []const u8) void {
             const page = window.page orelse return;
-            handlePageMessage(window, page, body, "");
+            handlePageMessage(window, page, body, "", true);
         }
 
         /// Handles one message from `page`, one of `window`'s (its `page`
         /// or a docked one), on the main thread. `source` is the URL of the
         /// document that posted it, as the webview reports it ("" when it
         /// reports none): what `Call.url` and `Call.origin` say.
-        pub fn handlePageMessage(window: *Window, page: anytype, body: []const u8, source: []const u8) void {
+        /// `is_main_frame` is false for a subframe's (an iframe's). A subframe
+        /// with no `source` is not the host document, and under an
+        /// `ipc_policy` neither is a main frame with none.
+        pub fn handlePageMessage(window: *Window, page: anytype, body: []const u8, source: []const u8, is_main_frame: bool) void {
             const app = window.app;
             var arena: std.heap.ArenaAllocator = .init(app.gpa);
             defer arena.deinit();
@@ -191,6 +204,19 @@ pub fn ipc(comptime Window: type, comptime App: type) type {
                 std.log.warn("nanoui: malformed message from page", .{});
                 return;
             };
+            const policy = page.queue.options.ipc_policy;
+            // Copied: a method may navigate the page or close it, and the
+            // webview's own string goes with that.
+            const url: []const u8 = if (source.len > 0)
+                a.dupe(u8, source) catch return
+            else if (!is_main_frame or policy != null)
+                ""
+            else
+                page_mod.fullUrl(a.alloc(u8, page.queue.current_url.len + page_mod.origin.len + 1) catch return, page.queue.current_url);
+            const allowed = if (policy) |p| p.allows(originOf(url), is_main_frame) else true;
+            // A refused subframe says nothing to the app, its window
+            // messages included, and hears nothing back.
+            if (!allowed and !is_main_frame) return;
             // A method may close `window` (freeing it) and its page: only
             // `page` is used after `callMethod`, and it outlives this call.
             page.queue.dispatching = true;
@@ -202,22 +228,23 @@ pub fn ipc(comptime Window: type, comptime App: type) type {
                 var aw: std.Io.Writer.Allocating = .init(a);
                 aw.writer.print("{{\"t\":\"reply\",\"id\":{d},", .{pageId(env.id)}) catch return;
                 const mark = aw.written().len;
-                const url = if (source.len > 0)
-                    source
-                else
-                    page_mod.fullUrl(a.alloc(u8, page.queue.current_url.len + page_mod.origin.len + 1) catch return, page.queue.current_url);
+                // Replies are read by the main frame, under ids of its own:
+                // a subframe's would answer some other call there.
+                const answer = is_main_frame or policy == null;
                 var call: Call = .{ .arena = a, .window = window, .page = @ptrCast(page), .label = page.queue.options.label, .url = url };
-                callMethod(app, &call, env.m, env.a, &aw.writer) catch |err| {
+                // Refused by the page's policy: the error reply, and no service sees it.
+                const failed: ?[]const u8 = if (allowed) callMethod(app, &call, env.m, env.a, &aw.writer) else "CallerNotAllowed";
+                if (failed) |name| {
                     aw.shrinkRetainingCapacity(mark);
                     aw.writer.writeAll("\"ok\":false,\"e\":") catch return;
-                    const text = std.fmt.allocPrint(a, "{s}: {s}", .{ env.m, @errorName(err) }) catch return;
+                    const text = std.fmt.allocPrint(a, "{s}: {s}", .{ env.m, name }) catch return;
                     std.json.Stringify.encodeJsonString(text, .{}, &aw.writer) catch return;
                     aw.writer.writeByte('}') catch return;
-                    page.enqueue(aw.written(), false);
+                    if (answer) page.enqueue(aw.written(), false);
                     return;
-                };
+                }
                 aw.writer.writeByte('}') catch return;
-                page.enqueue(aw.written(), false);
+                if (answer) page.enqueue(aw.written(), false);
             } else if (std.mem.eql(u8, env.t, "dom-ready")) {
                 page.domReady();
             } else if (std.mem.eql(u8, env.t, "page")) {
@@ -237,11 +264,12 @@ pub fn ipc(comptime Window: type, comptime App: type) type {
             }
         }
 
-        fn callMethod(app: *App, call: *Call, method: []const u8, args: []const std.json.Value, out: *std.Io.Writer) !void {
-            const dot = std.mem.indexOfScalar(u8, method, '.') orelse return error.UnknownMethod;
-            const svc = app.services.get(method[0..dot]) orelse return error.UnknownService;
-            try out.writeAll("\"ok\":true,\"v\":");
-            try svc.dispatch(svc.ctx, call, method[dot + 1 ..], args, out);
+        /// Null, or the name of what went wrong (`Service.dispatch`).
+        fn callMethod(app: *App, call: *Call, method: []const u8, args: []const std.json.Value, out: *std.Io.Writer) ?[]const u8 {
+            const dot = std.mem.indexOfScalar(u8, method, '.') orelse return "UnknownMethod";
+            const svc = app.services.get(method[0..dot]) orelse return "UnknownService";
+            out.writeAll("\"ok\":true,\"v\":") catch return "WriteFailed";
+            return svc.dispatch(svc.ctx, call, method[dot + 1 ..], args, out);
         }
     };
 }

@@ -1,0 +1,86 @@
+//! The window's caption buttons — minimise, maximise or restore, close —
+//! drawn by the app in its own title bar. With `title_bar = .hidden`, set
+//! `hide_caption_buttons = true` to make room for them.
+//!
+//! Windows 11's numbers, which these follow: a button 46 wide and 32 tall,
+//! flush with the window's top edge; a glyph 10 points across, its stroke
+//! evened out to about 1.1 points by `Glyph.weight`; the close one filled
+//! `#C42B1C` with a white glyph under the pointer, the other two a 6%
+//! text-colour wash, deeper while pressed. The maximise box answers
+//! `HTMAXBUTTON`, so hovering it offers the snap layouts.
+//!
+//!     const bar = ui.div(c).row().fixed().offset(c.size.w - 3 * kit.caption.width, 0)
+//!         .h(kit.caption.height).itemsStretch();
+//!     defer bar.end();
+//!     kit.captionButtons(c, win, .{});
+//!
+//! `win` is any `*Window` with `minimize`, `zoom`, `close` and
+//! `isMaximized` (nanoui's on every platform, and a test's own).
+const ui = @import("../ui/ui.zig");
+const kit = @import("kit.zig");
+const Glyph = @import("caption_glyph.zig").Glyph;
+
+/// A caption button's width, as Windows 11's.
+pub const width: f32 = 46;
+/// Its height. Windows 11's caption is 32 tall and sits against the window's
+/// top edge; a bar of this height at `offset(…, 0)` is the same band.
+pub const height: f32 = 32;
+
+pub const Options = struct {
+    /// Whether the window can be maximised: the button is drawn and `zoom`
+    /// is called; without it only minimise and close.
+    maximizable: bool = true,
+    /// The buttons' width; 46 as Windows 11's, 40 to fit a narrow bar.
+    width: f32 = width,
+    /// Their height, 32 as Windows 11's caption.
+    height: f32 = height,
+    /// Named in tooltips, for a bar with room for them.
+    tooltips: bool = false,
+};
+
+/// The three buttons, in a row at the end of the bar they're put in.
+pub fn captionButtons(c: *ui.Context, win: anytype, opts: Options) void {
+    const row = ui.div(c).row().h(opts.height).itemsStretch().justifyEnd();
+    defer row.end();
+    const tip: []const u8 = if (opts.tooltips) "Minimize" else "";
+    if (caption(c, .minimize, .{ .width = opts.width, .tooltip = tip }).clicked) win.minimize();
+    if (opts.maximizable) {
+        const zoomed = win.isMaximized();
+        const o = ButtonOptions{ .width = opts.width, .maximize = true, .tooltip = if (opts.tooltips) (if (zoomed) "Restore" else "Maximize") else "" };
+        if (caption(c, if (zoomed) .restore else .maximize, o).clicked) win.zoom();
+    }
+    if (caption(c, .close, .{ .width = opts.width, .tooltip = if (opts.tooltips) "Close" else "" }).clicked) win.close();
+}
+
+/// One button's own options: `Options` is the bar's.
+const ButtonOptions = struct {
+    width: f32,
+    tooltip: []const u8 = "",
+    /// The maximise button: Windows hit-tests it as the system's own.
+    maximize: bool = false,
+};
+
+/// One caption button: a box as wide as `width` and as tall as the bar, its
+/// glyph in the theme's text colour, a wash under the pointer (the close one
+/// red), a touch deeper while pressed.
+fn caption(c: *ui.Context, g: Glyph, opts: ButtonOptions) ui.Interaction {
+    const th = c.theme;
+    var b = ui.div(c).row().w(opts.width).hFull().itemsCenter().justifyCenter().control();
+    if (opts.maximize) b = b.windowMaximize();
+    const it = b.interaction();
+    defer b.end();
+    // Windows 11's caption reacts at once; this is near enough to read as
+    // instant while still easing, rather than a hard switch.
+    const hover = c.animate(it.id, 0x43415054, if (it.hovered) 1 else 0, 40);
+    const press = c.animate(it.id, 0x43415055, if (it.pressed) 1 else 0, 40);
+    const colors = g.colors(th.text, hover, press);
+    c.node(b.index).style.background = colors.background;
+    ui.icon(c, g.icon(), .{ .size = g.size(), .weight = g.weight(), .color = colors.foreground, .frame = opts.width });
+    if (opts.tooltip.len > 0) kit.tooltip(c, it, opts.tooltip, .{});
+    if (it.clicked) c.changed = true;
+    return it;
+}
+
+test {
+    _ = @import("tests_caption.zig");
+}

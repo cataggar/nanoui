@@ -25,13 +25,14 @@ const Field = struct {
     buf: ui.TextBuffer = .{},
     other: ui.TextBuffer = .{},
     focus: ?bool = null,
+    password: bool = false,
     fn view(s: *Field, c: *ui.Context) void {
         ui.column(c, .{ .padding = .all(20), .gap = 12 });
         defer ui.end(c);
         _ = ui.textField(c, &s.other, .{ .placeholder = "Other" });
         if (s.focus) |all| c.focusNext(all);
         s.focus = null;
-        _ = ui.textField(c, &s.buf, .{ .placeholder = "Address", .width = .{ .px = 300 } });
+        _ = ui.textField(c, &s.buf, .{ .placeholder = "Address", .width = .{ .px = 300 }, .password = s.password });
     }
     fn deinit(s: *Field) void {
         s.buf.deinit();
@@ -42,6 +43,39 @@ const Field = struct {
 fn selected(t: *ui.Tester) []const u8 {
     const f = t.ctx.focused_text.?;
     return f.text[@min(f.caret, f.anchor)..@max(f.caret, f.anchor)];
+}
+
+test "password fields ignore IME drafts but keep direct text and selection" {
+    var s: Field = .{ .password = true };
+    defer s.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(testing.allocator, .init(&s, Field.view), .{});
+    defer t.deinit();
+    s.buf.set("ab");
+    s.buf.focus();
+    s.buf.want_selection = .{ 1, 2 };
+    t.frame();
+    const draft: ui.TextOp = .{ .set_marked = .{ .text = "ni", .sel_start = 2, .sel_len = 0 } };
+    t.textOps(&.{draft});
+    try testing.expectEqualStrings("ab", s.buf.text());
+    try testing.expectEqualStrings("b", selected(&t));
+    try testing.expect(t.ctx.focused_text.?.marked == null);
+    t.typeText("é");
+    try testing.expectEqualStrings("aé", s.buf.text());
+    s.password = false;
+    t.frame();
+    t.textOps(&.{draft});
+    try testing.expect(t.ctx.focused_text.?.marked != null);
+    try testing.expectEqualStrings("aéni", s.buf.text());
+    // Becoming a password drops the draft rather than keeping it as text.
+    s.password = true;
+    t.frame();
+    try testing.expect(t.ctx.focused_text.?.marked == null);
+    try testing.expectEqualStrings("aé", s.buf.text());
+    s.password = false;
+    t.frame();
+    try testing.expect(t.ctx.focused_text.?.marked == null);
+    try testing.expectEqualStrings("aé", s.buf.text());
 }
 
 test "want_selection selects range" {
@@ -60,6 +94,57 @@ test "want_selection selects range" {
     // Typing replaces what is selected.
     t.typeText("x");
     try testing.expectEqualStrings("gix", s.buf.text());
+}
+
+test "text editing offsets cannot split a UTF-8 scalar" {
+    const emoji = "\u{1f642}";
+    const han = "\u{65e5}";
+    var s: Field = .{};
+    defer s.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(testing.allocator, .init(&s, Field.view), .{});
+    defer t.deinit();
+    try t.clickText("Address");
+
+    s.buf.set("A" ++ emoji ++ han);
+    s.buf.want_caret = 2;
+    t.frame();
+    try testing.expectEqual(@as(usize, 1), t.ctx.focused_text.?.caret);
+    t.typeText("x");
+    try testing.expectEqualStrings("Ax" ++ emoji ++ han, s.buf.text());
+
+    // A reversed selection rounds both ends down and retains its direction.
+    s.buf.want_selection = .{ 7, 4 };
+    t.frame();
+    try testing.expectEqual(@as(usize, 6), t.ctx.focused_text.?.anchor);
+    try testing.expectEqual(@as(usize, 2), t.ctx.focused_text.?.caret);
+    try testing.expectEqualStrings(emoji, selected(&t));
+
+    // A queued selection and insertion can run before another frame clamps.
+    t.textOps(&.{ .{ .select = .{ .anchor = 3, .caret = 8 } }, .{ .insert = "!" } });
+    try testing.expectEqualStrings("Ax!" ++ han, s.buf.text());
+
+    t.textOps(&.{.{ .set_marked = .{ .text = emoji, .sel_start = 1, .sel_len = std.math.maxInt(usize) } }});
+    try testing.expectEqual(@as(usize, 3), t.ctx.focused_text.?.anchor);
+    try testing.expectEqual(@as(usize, 7), t.ctx.focused_text.?.caret);
+    t.textOps(&.{.{ .insert = "?" }});
+    try testing.expectEqualStrings("Ax!?" ++ han, s.buf.text());
+}
+
+test "floorBoundary clamps offsets and tolerates invalid UTF-8" {
+    const floor = @import("utf8.zig").floorBoundary;
+    const text = "a\u{e9}\u{1f642}";
+    try testing.expectEqual(@as(usize, 0), floor("", 3));
+    try testing.expectEqual(@as(usize, text.len), floor(text, text.len + 5));
+    try testing.expectEqual(@as(usize, text.len), floor(text, std.math.maxInt(usize)));
+    try testing.expectEqual(@as(usize, 1), floor(text, 2));
+    try testing.expectEqual(@as(usize, 3), floor(text, 6));
+    // Stray continuation bytes have no lead byte, so offsets stay put.
+    try testing.expectEqual(@as(usize, 2), floor("\x80\x80\x80", 2));
+    try testing.expectEqual(@as(usize, 1), floor("a\x80b", 1));
+    try testing.expectEqual(@as(usize, 7), floor("hello\x80\x80\x80", 7));
+    // A truncated sequence rounds down to its lead byte.
+    try testing.expectEqual(@as(usize, 1), floor("a\xf0\x9f\x99", 3));
 }
 
 test "focusNext focuses field" {
@@ -185,6 +270,25 @@ test "system undo and redo with Cmd+Z and Cmd+Shift+Z" {
     try testing.expectEqualStrings("hello world", s.buf.text());
 }
 
+test "undo restores a deleted grapheme cluster" {
+    const cluster = "\u{1f469}\u{1f3fd}\u{200d}\u{1f4bb}";
+    var s: Field = .{};
+    defer s.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(testing.allocator, .init(&s, Field.view), .{});
+    defer t.deinit();
+    try t.clickText("Address");
+    s.buf.set("a" ++ cluster ++ "z");
+    s.buf.want_caret = 1 + cluster.len;
+    t.frame();
+    t.key(.backspace);
+    try testing.expectEqualStrings("az", s.buf.text());
+    try testing.expect(t.shortcut(.{ .key = 'z', .cmd = true }));
+    try testing.expectEqualStrings("a" ++ cluster ++ "z", s.buf.text());
+    try testing.expect(t.shortcut(.{ .key = 'z', .cmd = true, .shift = true }));
+    try testing.expectEqualStrings("az", s.buf.text());
+}
+
 test "triple-click selects line or field and Tab cycles between fields" {
     var s: Field = .{};
     defer s.deinit();
@@ -260,72 +364,6 @@ test "Tab and Shift+Tab cycle through three fields in order" {
     t.key(.tab);
     t.ctx.input.shift = false;
     try testing.expectEqualStrings("beta", t.ctx.focused_text.?.text);
-}
-
-const WrappedField = struct {
-    buf: ui.TextBuffer = .{},
-    wrapped: bool = false,
-    fn view(s: *WrappedField, cx: *ui.Context) void {
-        ui.column(cx, .{ .padding = .all(12) });
-        defer ui.end(cx);
-        if (s.wrapped) ui.row(cx, .{});
-        _ = ui.textField(cx, &s.buf, .{ .placeholder = "Name" });
-        if (s.wrapped) ui.end(cx);
-    }
-};
-
-test "focused textField keeps focus, caret, and undo when wrapped in a row" {
-    var s: WrappedField = .{};
-    defer s.buf.deinit();
-    var t: ui.Tester = undefined;
-    try t.init(testing.allocator, .init(&s, WrappedField.view), .{});
-    defer t.deinit();
-    try t.clickText("Name");
-    t.typeText("hello");
-    t.key(.left);
-    t.key(.left);
-    try testing.expectEqual(@as(usize, 3), t.ctx.focused_text.?.caret);
-
-    // Wrap the field in an extra ui.row on the next frame.
-    s.wrapped = true;
-    t.frame();
-    try testing.expect(t.ctx.focused_text != null);
-    try testing.expectEqual(@as(usize, 3), t.ctx.focused_text.?.caret);
-
-    // Typing continues at the preserved caret position, and undo still works.
-    t.typeText("X");
-    try testing.expectEqualStrings("helXlo", s.buf.text());
-    try testing.expectEqual(@as(usize, 4), t.ctx.focused_text.?.caret);
-    try testing.expect(t.shortcut(.{ .key = 'z', .cmd = true }));
-    try testing.expectEqualStrings("hello", s.buf.text());
-}
-
-test "composition survives a field rebuild and commits as one undo step" {
-    var s: WrappedField = .{};
-    defer s.buf.deinit();
-    var t: ui.Tester = undefined;
-    try t.init(testing.allocator, .init(&s, WrappedField.view), .{});
-    defer t.deinit();
-    try t.clickText("Name");
-
-    t.textOps(&.{.{ .set_marked = .{ .text = "\xE3\x81\xAB\xE3\x81\xBB", .sel_start = 6, .sel_len = 0 } }});
-    try testing.expectEqualStrings("\xE3\x81\xAB\xE3\x81\xBB", t.ctx.focused_text.?.text);
-    try testing.expectEqual([2]usize{ 0, 6 }, t.ctx.focused_text.?.marked.?);
-
-    // A structural change rebuilds the same field under a new parent.
-    s.wrapped = true;
-    t.frame();
-    try testing.expectEqualStrings("\xE3\x81\xAB\xE3\x81\xBB", t.ctx.focused_text.?.text);
-    try testing.expectEqual([2]usize{ 0, 6 }, t.ctx.focused_text.?.marked.?);
-
-    // Updating marked text replaces the old composition; commit replaces it
-    // once, and one undo restores the text from before composition began.
-    t.textOps(&.{.{ .set_marked = .{ .text = "\xE6\x97\xA5\xE6\x9C\xAC", .sel_start = 6, .sel_len = 0 } }});
-    t.textOps(&.{.{ .insert = "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E" }});
-    try testing.expectEqualStrings("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E", s.buf.text());
-    try testing.expect(t.ctx.focused_text.?.marked == null);
-    try testing.expect(t.shortcut(.{ .key = 'z', .cmd = true }));
-    try testing.expectEqualStrings("", s.buf.text());
 }
 
 test "moving focus during composition sends later text only to the new field" {
@@ -513,4 +551,6 @@ test "multiline textArea preserves newlines on paste" {
 test {
     _ = @import("textedit.zig");
     _ = @import("scroll.zig");
+    _ = @import("tests_textarea_followup.zig");
+    _ = @import("tests_text_focus.zig");
 }

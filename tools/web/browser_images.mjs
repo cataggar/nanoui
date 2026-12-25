@@ -98,6 +98,82 @@ function assertRgbNear(actual, expected, tol, label) {
   }
 }
 
+async function openImages(page, baseUrl, options) {
+  await page.goto(`${baseUrl}/`);
+  await page.evaluate(async startOptions => {
+    document.documentElement.style.margin = "0";
+    document.body.style.margin = "0";
+    document.body.replaceChildren();
+    const canvas = document.createElement("canvas");
+    canvas.style.display = "block";
+    canvas.style.width = "420px";
+    canvas.style.height = "300px";
+    document.body.append(canvas);
+    const { start } = await import("./nanoui.js");
+    window.nanoui = await start({
+      canvas,
+      url: "./images_test.wasm",
+      width: 420,
+      height: 300,
+      scale: 1,
+      ...startOptions,
+    });
+  }, options);
+}
+
+// WebGPU gone for good: the images load again into the WebGL2 renderer.
+async function checkWebGL2Failover(browser, baseUrl) {
+  const ctx = await browser.newContext({ viewport: { width: 420, height: 300 }, deviceScaleFactor: 1 });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  await openImages(page, baseUrl, { gpu: "auto" });
+  const loaded = () => {
+    const e = window.nanoui.exports;
+    return e.img_test_visible_ready() >= 3 && e.img_test_visible_failed() >= 1 && e.img_test_animating() === 0;
+  };
+  await page.waitForFunction(loaded);
+  const before = await page.evaluate(() => {
+    const r = window.nanoui;
+    navigator.gpu.requestAdapter = async () => null;
+    const state = { backend: r.backend, completed: r.images.stats.completed };
+    r.host.debugLoseDevice();
+    return state;
+  });
+  assert.equal(before.backend, "webgpu");
+  await page.waitForFunction(n => window.nanoui.backend === "webgl2" && window.nanoui.images.stats.completed >= n + 3, before.completed);
+  await page.waitForFunction(loaded);
+  await page.waitForTimeout(250);
+  const slots = await sampleShot(page, [[48, 48], [128, 48], [208, 48]]);
+  for (const [i, want] of [[220, 40, 60], [127, 217, 207], [30, 90, 230]].entries())
+    assertRgbNear(slots[i], want, 6, `WebGL2 failover slot${i}`);
+  assert.equal(await page.evaluate(() => {
+    window.nanoui.destroy();
+    return window.nanoui.gpu.objects.size;
+  }), 1, "GPU handle leak after WebGL2 failover");
+  assert.deepEqual(errors, []);
+  await ctx.close();
+}
+
+// Canvas 2D has no textures: placeholders, no fetches and no idle frames.
+async function checkCanvas2D(browser, baseUrl) {
+  const ctx = await browser.newContext({ viewport: { width: 420, height: 300 }, deviceScaleFactor: 1 });
+  const page = await ctx.newPage();
+  const requests = [];
+  page.on("request", r => { if (r.url().includes("/test-images/")) requests.push(r.url()); });
+  await openImages(page, baseUrl, { cpu: true });
+  await page.waitForFunction(() => window.nanoui.exports.nanoui_web_frames() > 0);
+  await page.waitForTimeout(300);
+  const callbacks = await page.evaluate(() => window.nanoui.host.stats.callbacks);
+  await page.waitForTimeout(400);
+  assert.equal(await page.evaluate(() => window.nanoui.backend), "canvas2d");
+  assert.equal(await page.evaluate(() => window.nanoui.host.stats.callbacks), callbacks, "Canvas 2D images keep no frames running");
+  assert.equal(await page.evaluate(() => window.nanoui.exports.img_test_visible_ready()), 0);
+  assert.ok(await page.evaluate(() => window.nanoui.exports.img_test_visible_failed()) >= 4);
+  assert.deepEqual(requests, []);
+  await ctx.close();
+}
+
 export async function runImageCacheSuite(browser, baseUrl) {
   const fixturesDir = fileURLToPath(new URL("../../zig-out/web/test-images", import.meta.url));
   await generateFixtures(fixturesDir);
@@ -109,26 +185,7 @@ export async function runImageCacheSuite(browser, baseUrl) {
       const page = await ctx.newPage();
       const errors = [];
       page.on("pageerror", e => errors.push(e.message));
-      await page.goto(`${baseUrl}/`);
-      await page.evaluate(async gpu => {
-        document.documentElement.style.margin = "0";
-        document.body.style.margin = "0";
-        document.body.replaceChildren();
-        const canvas = document.createElement("canvas");
-        canvas.style.display = "block";
-        canvas.style.width = "420px";
-        canvas.style.height = "300px";
-        document.body.append(canvas);
-        const { start } = await import("./nanoui.js");
-        window.nanoui = await start({
-          canvas,
-          url: "./images_test.wasm",
-          gpu,
-          width: 420,
-          height: 300,
-          scale: 1,
-        });
-      }, backend);
+      await openImages(page, baseUrl, { gpu: backend });
 
       assert.equal(await page.evaluate(() => window.nanoui.backend), backend);
 
@@ -296,6 +353,9 @@ export async function runImageCacheSuite(browser, baseUrl) {
       assert.deepEqual(errors, []);
       await ctx.close();
     }
+
+    await checkWebGL2Failover(browser, baseUrl);
+    await checkCanvas2D(browser, baseUrl);
 
     // Cross-backend alpha blending parity (WebGPU vs WebGL2 <= 3 per channel).
     for (let c = 0; c < 3; c++) {

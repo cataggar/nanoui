@@ -1,8 +1,10 @@
-//! Transform chain, backface visibility, inverse frame mapping, pixel bounds,
-//! and incremental damage rectangles for the CPU renderer (`raster.zig`).
+//! Transform chain, backface visibility, inverse frame mapping, and pixel
+//! bounds for the CPU renderer (`raster.zig`), at its clock (`raster.time`).
 //! Matches `shader.metal` and `shader_shapes.wgsl` forward and inverse math.
 const std = @import("std");
 const gpu = @import("gpu.zig");
+const raster = @import("raster.zig");
+const spin_pulse = @import("spin_pulse.zig");
 
 pub const LocalPoint = struct {
     world: [2]f32,
@@ -27,7 +29,7 @@ pub inline fn isHidden(i: *const gpu.Instance) bool {
 
 /// Whether `i` moves pixels away from axis-aligned identity coordinates.
 pub inline fn hasTransform(i: *const gpu.Instance) bool {
-    return i.xf[0] != 0.0 or i.turn[0] != 0.0 or i.vel[2] == 2.0 or gpu.hasMatrix(i) or gpu.affine(i) != null;
+    return i.xf[0] != 0.0 or spin_pulse.moves(i) or i.turn[0] != 0.0 or i.vel[2] == 2.0 or gpu.hasMatrix(i) or gpu.affine(i) != null;
 }
 
 /// Clips in `landed` (`screen`) space before perspective `turn`.
@@ -56,15 +58,17 @@ pub fn forwardPoint(p_unrot: [2]f32, i: *const gpu.Instance) ForwardPoint {
     var p = p_unrot;
     if (i.kind != gpu.Kind.segment and i.kind != gpu.Kind.triangle) {
         if (i.vel[2] == 2.0) p[0] = 2.0 * i.vel[3] - p[0];
-        if (gpu.affine(i)) |m| {
-            const dx = p[0] - i.xf[2];
-            const dy = p[1] - i.xf[3];
+        const a = spin_pulse.angle(i, raster.time);
+        const k = spin_pulse.pulse(i, raster.time).scale;
+        if (gpu.affineAt(i, a)) |m| {
+            const dx = (p[0] - i.xf[2]) * k;
+            const dy = (p[1] - i.xf[3]) * k;
             p = .{ i.xf[2] + m[0] * dx + m[1] * dy, i.xf[3] + m[2] * dx + m[3] * dy };
-        } else if (i.xf[0] != 0.0) {
-            const ca = @cos(i.xf[0]);
-            const sa = @sin(i.xf[0]);
-            const dx = p[0] - i.xf[2];
-            const dy = p[1] - i.xf[3];
+        } else if (a != 0.0 or k != 1.0) {
+            const ca = @cos(a);
+            const sa = @sin(a);
+            const dx = (p[0] - i.xf[2]) * k;
+            const dy = (p[1] - i.xf[3]) * k;
             p = .{ i.xf[2] + ca * dx - sa * dy, i.xf[3] + sa * dx + ca * dy };
         }
     }
@@ -100,16 +104,19 @@ pub fn inverseFrame(seen: [2]f32, i: *const gpu.Instance) ?LocalPoint {
     }
     var unrot = world;
     if (i.kind != gpu.Kind.segment and i.kind != gpu.Kind.triangle) {
-        if (gpu.affine(i)) |m| {
-            const det_a = m[0] * m[3] - m[1] * m[2];
+        const a = spin_pulse.angle(i, raster.time);
+        const k = spin_pulse.pulse(i, raster.time).scale;
+        if (@abs(k) < 1e-9) return null;
+        if (gpu.affineAt(i, a)) |m| {
+            const det_a = (m[0] * m[3] - m[1] * m[2]) * k;
             if (@abs(det_a) < 1e-9) return null;
             const d: [2]f32 = .{ world[0] - i.xf[2], world[1] - i.xf[3] };
             unrot = .{ i.xf[2] + (m[3] * d[0] - m[1] * d[1]) / det_a, i.xf[3] + (-m[2] * d[0] + m[0] * d[1]) / det_a };
-        } else if (i.xf[0] != 0.0) {
+        } else if (a != 0.0 or k != 1.0) {
             const d: [2]f32 = .{ world[0] - i.xf[2], world[1] - i.xf[3] };
-            const ca = @cos(i.xf[0]);
-            const sa = @sin(i.xf[0]);
-            unrot = .{ i.xf[2] + ca * d[0] + sa * d[1], i.xf[3] - sa * d[0] + ca * d[1] };
+            const ca = @cos(a);
+            const sa = @sin(a);
+            unrot = .{ i.xf[2] + (ca * d[0] + sa * d[1]) / k, i.xf[3] + (-sa * d[0] + ca * d[1]) / k };
         }
         if (i.vel[2] == 2.0) unrot[0] = 2.0 * i.vel[3] - unrot[0];
     }
@@ -144,20 +151,24 @@ pub inline fn unrotate(i: *const gpu.Instance, wx_in: f32, wy_in: f32) [2]f32 {
         return pt.unrot;
     }
     const p = unmatrix(i, wx_in, wy_in);
-    if (i.kind == gpu.Kind.texture) if (gpu.affine(i)) |m| {
+    const k = spin_pulse.pulse(i, raster.time).scale;
+    if (i.kind == gpu.Kind.texture) if (gpu.affineAt(i, spin_pulse.angle(i, raster.time))) |m| {
+        // The map's inverse, about the pivot: back into the box's own
+        // coordinates. A map that flattens the box to a line shows nothing.
         const det = m[0] * m[3] - m[1] * m[2];
-        if (@abs(det) < 1e-9) return .{ -1e9, -1e9 };
+        if (@abs(det) < 1e-9 or @abs(k) < 1e-9) return .{ -1e9, -1e9 };
         const dx = p[0] - i.xf[2];
         const dy = p[1] - i.xf[3];
-        return .{ i.xf[2] + (m[3] * dx - m[1] * dy) / det, i.xf[3] + (-m[2] * dx + m[0] * dy) / det };
+        return .{ i.xf[2] + (m[3] * dx - m[1] * dy) / (det * k), i.xf[3] + (-m[2] * dx + m[0] * dy) / (det * k) };
     };
-    const a = i.xf[0];
-    if (a == 0) return p;
+    const a = spin_pulse.angle(i, raster.time);
+    if (a == 0 and k == 1) return p;
+    if (@abs(k) < 1e-9) return .{ -1e9, -1e9 };
     const dx = p[0] - i.xf[2];
     const dy = p[1] - i.xf[3];
     const ca = @cos(a);
     const sa = @sin(a);
-    return .{ i.xf[2] + ca * dx + sa * dy, i.xf[3] - sa * dx + ca * dy };
+    return .{ i.xf[2] + (ca * dx + sa * dy) / k, i.xf[3] + (-sa * dx + ca * dy) / k };
 }
 
 /// The pixels an instance covers: its quad (grown for a shadow's blur),
@@ -214,10 +225,12 @@ pub fn bounds(out: gpu.Pixels, i: *const gpu.Instance, scale: f32) ?[4]usize {
         return .{ @intFromFloat(px0), @intFromFloat(py0), @intFromFloat(px1), @intFromFloat(py1) };
     }
 
-    const map = gpu.affine(i);
-    if (i.xf[0] != 0 or map != null) {
-        const ca = @cos(i.xf[0]);
-        const sa = @sin(i.xf[0]);
+    const a = spin_pulse.angle(i, raster.time);
+    const map = gpu.affineAt(i, a);
+    if (i.xf[0] != 0 or i.xf[1] != 0 or i.pulse[0] > 0 or map != null) {
+        const k = spin_pulse.pulse(i, raster.time).scale;
+        const ca = @cos(a);
+        const sa = @sin(a);
         const m = map orelse [4]f32{ ca, -sa, sa, ca };
         const px = i.xf[2];
         const py = i.xf[3];
@@ -227,9 +240,9 @@ pub fn bounds(out: gpu.Pixels, i: *const gpu.Instance, scale: f32) ?[4]usize {
         ry0 = 1e9;
         rx1 = -1e9;
         ry1 = -1e9;
-        for (0..4) |k| {
-            const dx = xs[k] - px;
-            const dy = ys[k] - py;
+        for (0..4) |n| {
+            const dx = (xs[n] - px) * k;
+            const dy = (ys[n] - py) * k;
             const tx = px + m[0] * dx + m[1] * dy;
             const ty = py + m[2] * dx + m[3] * dy;
             rx0 = @min(rx0, tx);
@@ -268,50 +281,16 @@ pub fn bounds(out: gpu.Pixels, i: *const gpu.Instance, scale: f32) ?[4]usize {
     return .{ @intFromFloat(px0), @intFromFloat(py0), @intFromFloat(px1), @intFromFloat(py1) };
 }
 
-/// The pixels (x0, y0, x1, y1) in which a frame of `new` instances differs
-/// from one of `old`, both drawn `width` x `height` with the same atlases;
-/// null when none do.
-pub fn damage(width: usize, height: usize, old: []const gpu.Instance, new: []const gpu.Instance, scale: f32) ?[4]usize {
-    const out: gpu.Pixels = .{ .bytes = &.{}, .width = width, .height = height };
-    for (new) |*i| if (i.kind == gpu.Kind.glass) return .{ 0, 0, width, height };
-    var start: usize = 0;
-    while (start < old.len and start < new.len and same(&old[start], &new[start])) start += 1;
-    var old_end = old.len;
-    var new_end = new.len;
-    while (old_end > start and new_end > start and same(&old[old_end - 1], &new[new_end - 1])) {
-        old_end -= 1;
-        new_end -= 1;
-    }
-    const before = old[start..old_end];
-    const after = new[start..new_end];
-    var region: ?[4]usize = null;
-    if (before.len == after.len) {
-        for (before, after) |*a, *b| if (!same(a, b)) {
-            cover(&region, bounds(out, a, scale));
-            cover(&region, bounds(out, b, scale));
-        };
-    } else {
-        for (before) |*a| cover(&region, bounds(out, a, scale));
-        for (after) |*b| cover(&region, bounds(out, b, scale));
-    }
-    return region;
-}
-
-fn same(a: *const gpu.Instance, b: *const gpu.Instance) bool {
-    return std.mem.eql(u8, std.mem.asBytes(a), std.mem.asBytes(b));
-}
-
-fn cover(region: *?[4]usize, b: ?[4]usize) void {
-    const add = b orelse return;
-    region.* = if (region.*) |r| .{ @min(r[0], add[0]), @min(r[1], add[1]), @max(r[2], add[2]), @max(r[3], add[3]) } else add;
-}
-
-test "forwardPoint and inverseFrame roundtrip mirror, rotation, affine, and perspective turn" {
+test "forwardPoint and inverseFrame roundtrip mirror, rotation, spin, pulse, affine, and perspective turn" {
+    const was = raster.time;
+    defer raster.time = was;
+    raster.time = 0.3;
     const inst: gpu.Instance = .{
         .rect = .{ 40, 60, 80, 50 },
         .color = .{ 1, 1, 1, 1 },
         .kind = gpu.Kind.vector_text,
-        .xf = .{ 0.37, 0, 80, 85 },
+        .xf = .{ 0.37, 1.5, 80, 85 },
+        .pulse = .{ 2, 0.2, 0.5, 0 },
         .vel = .{ 0, 0, 2.0, 80 },
         .turn = .{ 2.35, 500, 90, 90 },
         .m = .{ 1.25, 0.15, -0.2, 1.1 },
@@ -352,5 +331,5 @@ test "backface culling hides turned-away faces and damage tracks vector_text bou
 
     const g1 = gpu.vectorGlyph(.{ 10, 20, 15, 18 }, .{ 0, 1, 1, 0 }, 9, .{ .r = 1, .g = 1, .b = 1, .a = 1 }, .{ 0, 0, 400, 300 });
     const g2 = gpu.vectorGlyph(.{ 40, 20, 15, 18 }, .{ 0, 1, 1, 0 }, 9, .{ .r = 1, .g = 1, .b = 1, .a = 1 }, .{ 0, 0, 400, 300 });
-    try std.testing.expectEqual(@as(?[4]usize, .{ 20, 40, 110, 76 }), damage(400, 300, &.{g1}, &.{g2}, 2.0));
+    try std.testing.expectEqual(@as(?[4]usize, .{ 20, 40, 110, 76 }), raster.damage(400, 300, &.{g1}, &.{g2}, 2.0));
 }

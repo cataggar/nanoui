@@ -8,6 +8,8 @@ const ui = @import("ui/ui.zig");
 const Surface = @import("ui/surface.zig").Surface;
 const Lights = @import("window_lights.zig").Lights;
 const tabs = @import("window_tabs.zig");
+const window_delegate = @import("window_delegate.zig");
+const material = @import("backdrop_mac.zig");
 
 const window_types = @import("window_types.zig");
 pub const Asset = window_types.Asset;
@@ -19,6 +21,14 @@ pub const PageDropPhase = window_types.PageDropPhase;
 pub const PageDropOffer = window_types.PageDropOffer;
 pub const PageDropEvent = window_types.PageDropEvent;
 pub const PageFileDrop = window_types.PageFileDrop;
+pub const PageDownloadRequest = window_types.PageDownloadRequest;
+pub const PageDownloadStatus = window_types.PageDownloadStatus;
+pub const PageDownloadResult = window_types.PageDownloadResult;
+pub const PageDownloadDestination = window_types.PageDownloadDestination;
+pub const PageDownload = window_types.PageDownload;
+pub const PageNavigationDecision = window_types.PageNavigationDecision;
+pub const PageNavigationRequest = window_types.PageNavigationRequest;
+pub const PageNavigationPolicy = window_types.PageNavigationPolicy;
 pub const Content = window_types.Content;
 pub const TitleBar = window_types.TitleBar;
 pub const Callback = window_types.Callback(Window);
@@ -38,6 +48,8 @@ fn setAppIcon(icon: []const u8) void {
 }
 
 pub const Window = struct {
+    pub const Timer = @import("apple_window_timer.zig").Timer;
+    pub const after = @import("apple_window_timer.zig").after;
     /// Performs the native close action when visible, or closes directly when hidden or borderless.
     pub const performClose = tabs.performClose;
     /// Adds `other` to this window's native tab group.
@@ -58,6 +70,9 @@ pub const Window = struct {
     /// Pages docked in a native-UI window's views (`dockPage`).
     docked: std.ArrayList(*Page) = .empty,
     surface: ?*Surface = null,
+    backdrop: window_types.Backdrop = .none,
+    backdrop_tint: window_types.BackdropTint = .{},
+    backdrop_saved: ?material.Saved = null,
     title_bar: TitleBar = .default,
     on_close: ?Callback = null,
     on_resize: ?Callback = null,
@@ -72,6 +87,7 @@ pub const Window = struct {
     closed: bool = false,
     /// When a popover last hid itself, losing the keys.
     resigned_at: f64 = 0,
+    dialogs: @import("dialog_sheet.zig").Host = .{},
 
     pub fn create(app: *App, options: Options) !*Window {
         const pool = objc.Pool.push();
@@ -94,11 +110,11 @@ pub const Window = struct {
         const rect: objc.CGRect = .{ .size = .{ .width = options.width, .height = options.height } };
         // A borderless window or panel takes keys only if its class says it can.
         const window_class = if (popover) objc.defineClass(.{ .name = "NanoUIPopover", .superclass = "NSPanel", .methods = &.{
-            .{ .name = "canBecomeKeyWindow", .imp = &yes, .types = "B@:" },
+            .{ .name = "canBecomeKeyWindow", .imp = &window_delegate.yes, .types = "B@:" },
         } }) else if (borderless and options.kind == .panel)
-            objc.defineClass(.{ .name = "NanoUIBorderlessPanel", .superclass = "NSPanel", .methods = &borderless_methods })
+            objc.defineClass(.{ .name = "NanoUIBorderlessPanel", .superclass = "NSPanel", .methods = &window_delegate.borderless_methods })
         else if (borderless)
-            objc.defineClass(.{ .name = "NanoUIBorderlessWindow", .superclass = "NSWindow", .methods = &borderless_methods })
+            objc.defineClass(.{ .name = "NanoUIBorderlessWindow", .superclass = "NSWindow", .methods = &window_delegate.borderless_methods })
         else if (options.kind == .panel) objc.class("NSPanel") else objc.class("NSWindow");
         const nswindow = objc.msg(objc.Object, objc.msg(objc.Object, window_class, "alloc", .{}), "initWithContentRect:styleMask:backing:defer:", .{
             rect, style, @as(objc.NSUInteger, 2), objc.NO,
@@ -119,30 +135,14 @@ pub const Window = struct {
         objc.msg(void, nswindow, "setReleasedWhenClosed:", .{objc.NO});
         objc.msg(void, nswindow, "setTitle:", .{objc.nsString(options.title)});
         objc.msg(void, nswindow, "setContentMinSize:", .{objc.CGSize{ .width = options.min_width, .height = options.min_height }});
-        if (options.title_bar == .hidden and !borderless) {
+        const hidden_title = options.title_bar == .hidden and !borderless;
+        if (hidden_title) {
             objc.msg(void, nswindow, "setTitlebarAppearsTransparent:", .{objc.YES});
             objc.msg(void, nswindow, "setTitleVisibility:", .{@as(objc.NSInteger, 1)});
+            if (options.hide_caption_buttons) Lights.hide(nswindow);
         }
 
-        const delegate_class = objc.defineClass(.{
-            .name = "NanoUIWindowDelegate",
-            .protocols = &.{"NSWindowDelegate"},
-            .methods = &.{
-                .{ .name = "windowWillClose:", .imp = &windowWillClose, .types = "v@:@" },
-                .{ .name = "windowDidChangeOcclusionState:", .imp = &occlusionChanged, .types = "v@:@" },
-                .{ .name = "windowDidChangeScreen:", .imp = &screenChanged, .types = "v@:@" },
-                .{ .name = "windowDidResize:", .imp = &didResize, .types = "v@:@" },
-                .{ .name = "windowDidMove:", .imp = &didMove, .types = "v@:@" },
-                .{ .name = "windowWillEnterFullScreen:", .imp = &willFullScreen, .types = "v@:@" },
-                .{ .name = "windowDidEnterFullScreen:", .imp = &fullScreenChanged, .types = "v@:@" },
-                .{ .name = "windowWillExitFullScreen:", .imp = &willFullScreen, .types = "v@:@" },
-                .{ .name = "windowDidExitFullScreen:", .imp = &fullScreenChanged, .types = "v@:@" },
-                .{ .name = "windowDidBecomeKey:", .imp = &keyChanged, .types = "v@:@" },
-                .{ .name = "windowDidResignKey:", .imp = &keyChanged, .types = "v@:@" },
-                .{ .name = "windowShouldClose:", .imp = &shouldClose, .types = "c@:@" },
-                .{ .name = "lightsMoved:", .imp = &lightsMoved, .types = "v@:@" },
-            },
-        });
+        const delegate_class = window_delegate.defineClass(Window);
         const delegate = objc.msg(objc.Object, delegate_class, "new", .{});
         objc.setZig(delegate, self);
         objc.msg(void, nswindow, "setDelegate:", .{delegate});
@@ -151,8 +151,10 @@ pub const Window = struct {
             .app = app,
             .nswindow = nswindow,
             .delegate = delegate,
+            .backdrop = material.effective(options.backdrop),
+            .backdrop_tint = options.backdrop_tint,
             .title_bar = options.title_bar,
-            .can_place_lights = options.title_bar == .hidden and !borderless,
+            .can_place_lights = hidden_title and !options.hide_caption_buttons,
             .options_lights = options.traffic_lights,
             .on_close = options.on_close,
             .on_resize = options.on_resize,
@@ -163,9 +165,13 @@ pub const Window = struct {
         };
 
         switch (options.content) {
-            .page => |p| self.page = try Page.create(self, p),
+            .page => |p| {
+                if (options.theme != null) self.setTheme(options.theme);
+                self.page = try Page.create(self, p);
+            },
             .view => |v| self.surface = try Surface.create(self, v, options.theme),
         }
+        if (self.surface) |s| s.setRenderScale(options.render_scale);
         if (self.surface == null) Lights.sync(self, options.traffic_lights, 28);
         if (popover) {
             objc.msg(void, nswindow, "setOpaque:", .{objc.NO});
@@ -179,11 +185,12 @@ pub const Window = struct {
             const content = objc.msg(objc.Object, nswindow, "contentView", .{});
             objc.msg(void, content, "setWantsLayer:", .{objc.YES});
             if (objc.msg(?objc.Object, content, "layer", .{})) |layer| {
-                objc.msg(void, layer, "setCornerRadius:", .{@as(f64, 12)});
+                objc.msg(void, layer, "setCornerRadius:", .{material.popover_radius});
                 objc.msg(void, layer, "setMasksToBounds:", .{objc.YES});
             }
         }
 
+        material.apply(self, .none);
         if (options.screen) |id| if (screen_list.byId(id)) |sc| {
             // On that screen: from its top left, else centered on it.
             const x = sc.frame.x + (options.x orelse @max(0, (sc.frame.width - options.width) / 2));
@@ -236,6 +243,11 @@ pub const Window = struct {
         objc.msg(void, self.nswindow, "zoom:", .{@as(?objc.Object, null)});
     }
 
+    /// Whether the window is zoomed (maximised): NSWindow keeps the state.
+    pub fn isMaximized(self: *Window) bool {
+        return objc.msg(objc.BOOL, self.nswindow, "isZoomed", .{});
+    }
+
     pub const Frame = struct { x: f64, y: f64, width: f64, height: f64 };
 
     /// The window's frame in screen points from the primary screen's top left.
@@ -274,6 +286,15 @@ pub const Window = struct {
 
     pub fn center(self: *Window) void {
         objc.msg(void, self.nswindow, "center", .{});
+    }
+
+    /// The drawable's share of the display's pixels (`Options.render_scale`), from now on.
+    pub fn setRenderScale(self: *Window, scale: f32) void {
+        if (self.surface) |s| s.setRenderScale(scale);
+    }
+
+    pub fn renderScale(self: *Window) f32 {
+        return if (self.surface) |s| s.render_scale else 1;
     }
 
     pub fn setMinSize(self: *Window, width: f64, height: f64) void {
@@ -330,6 +351,37 @@ pub const Window = struct {
         objc.msg(void, self.nswindow, "setAlphaValue:", .{std.math.clamp(opacity, 0, 1)});
     }
 
+    /// Direct support before fallback. Liquid Glass requires macOS 26+.
+    pub fn supportsBackdrop(_: *const Window, b: window_types.Backdrop) bool {
+        const choice = material.effective(b);
+        return switch (b) {
+            .auto, .blur => choice.isMaterial(),
+            else => b == choice,
+        };
+    }
+
+    pub fn effectiveBackdrop(self: *const Window) window_types.Backdrop {
+        return self.backdrop;
+    }
+
+    /// Changes the window's theme. Null restores the view or system choice.
+    pub fn setTheme(self: *Window, theme: ?ui.Theme) void {
+        const s = self.surface orelse return @import("ui/surface_theme.zig").applyWindow(self.nswindow, theme);
+        if (@import("ui/theme.zig").sameChoice(s.theme_override, theme)) return;
+        s.theme_override = theme;
+        self.redraw();
+    }
+
+    pub fn setBackdrop(self: *Window, b: window_types.Backdrop, tint: window_types.BackdropTint) void {
+        const previous = self.backdrop;
+        self.backdrop = material.effective(b);
+        const tint_changed = self.backdrop.isMaterial() and self.backdrop_tint.opacity != tint.opacity;
+        self.backdrop_tint = tint;
+        if (self.backdrop == previous and !tint_changed) return;
+        material.apply(self, previous);
+        self.redraw();
+    }
+
     /// The visible frame of the screen the window is on, in points: the menu
     /// bar and the Dock left out, so it is the room there is for a window.
     pub fn monitorSize(self: *Window) [2]f64 {
@@ -351,9 +403,12 @@ pub const Window = struct {
         if (self.surface) |s| s.occlusionChanged();
     }
 
+    /// Orders the window out. Its surface lets its drawables go as for a
+    /// window covered or minimized (`Surface.occlusionChanged`), and draws
+    /// at full size again when the window is shown.
     pub fn hide(self: *Window) void {
         objc.msg(void, self.nswindow, "orderOut:", .{@as(?objc.Object, null)});
-        if (self.surface) |s| s.is_visible = false;
+        if (self.surface) |s| s.occlusionChanged();
         self.app.wentAway();
     }
 
@@ -427,6 +482,18 @@ pub const Window = struct {
         return p.loadRequest(req);
     }
 
+    /// The current press of this window's opted-in page. Main thread only.
+    pub fn pageFileDragGesture(self: *const Window) ?window_types.PageFileDrag.Gesture {
+        const p = self.page orelse return null;
+        return p.fileDragGesture();
+    }
+
+    /// Starts a copy-only page file drag. Main thread only.
+    pub fn startPageFileDrag(self: *Window, offer: window_types.PageFileDrag) !void {
+        const p = self.page orelse return error.NoPage;
+        try p.startFileDrag(offer);
+    }
+
     /// Shows entry `i` of `PageOptions.pages` (the bar's buttons).
     pub fn showPage(self: *Window, i: usize) void {
         const p = self.page orelse return;
@@ -461,13 +528,16 @@ pub const Window = struct {
         }
     };
 
-    fn teardown(self: *Window) void {
+    pub fn teardown(self: *Window) void {
         self.closed = true;
+        @import("dialog_sheet.zig").ownerClosed(self);
+        @import("apple_window_timer.zig").close(self);
         if (self.on_close) |cb| cb.func(cb.ctx, self);
         if (self.page) |p| p.destroy();
         for (self.docked.items) |p| p.destroy();
         self.docked.deinit(self.app.gpa);
         if (self.surface) |s| s.destroy();
+        if (self.backdrop_saved) |saved| objc.release(saved.color);
         self.page = null;
         self.surface = null;
         if (self.lights != null) Lights.stopObserving(self.delegate);
@@ -489,107 +559,4 @@ fn primaryHeight() f64 {
     return objc.msg(objc.CGRect, primary, "frame", .{}).size.height;
 }
 
-fn occlusionChanged(self_obj: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) void {
-    const w = objc.getZig(Window, self_obj) orelse return;
-    if (w.surface) |s| s.occlusionChanged();
-    if (objc.msg(objc.NSUInteger, w.nswindow, "occlusionState", .{}) & 2 == 0) w.app.wentAway();
-}
-
-fn screenChanged(self_obj: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) void {
-    const w = objc.getZig(Window, self_obj) orelse return;
-    if (w.surface) |s| s.screenChanged();
-}
-
-/// The title bar's views moved, or are about to be left where AppKit put them.
-fn lightsMoved(self_obj: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) void {
-    const w = objc.getZig(Window, self_obj) orelse return;
-    const l = if (w.lights) |*l| l else return;
-    if (l.placing or l.pending) return;
-    l.pending = true;
-    l.place(w.nswindow);
-    // Frame notifications can arrive halfway through AppKit's layout; its
-    // remaining writes can undo the synchronous placement of the last button.
-    // Retain the delegate, not Window: teardown clears its Zig pointer.
-    _ = objc.retain(self_obj);
-    objc.dispatchMain(self_obj, finishLightsLayout);
-}
-
-fn finishLightsLayout(ctx: ?*anyopaque) callconv(.c) void {
-    const delegate: objc.Object = @ptrCast(ctx orelse return);
-    defer objc.release(delegate);
-    const w = objc.getZig(Window, delegate) orelse return;
-    if (w.lights) |*l| {
-        l.pending = false;
-        l.place(w.nswindow);
-    }
-}
-
-fn didResize(self_obj: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) void {
-    const w = objc.getZig(Window, self_obj) orelse return;
-    if (w.lights) |*l| l.place(w.nswindow);
-    if (w.on_resize) |cb| cb.func(cb.ctx, w);
-}
-
-fn didMove(self_obj: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) void {
-    const w = objc.getZig(Window, self_obj) orelse return;
-    if (w.on_move) |cb| cb.func(cb.ctx, w);
-}
-
-fn willFullScreen(self_obj: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) void {
-    const w = objc.getZig(Window, self_obj) orelse return;
-    if (w.surface) |s| {
-        s.updateGeometry();
-        s.frame();
-    }
-}
-
-fn fullScreenChanged(self_obj: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) void {
-    const w = objc.getZig(Window, self_obj) orelse return;
-    if (w.on_fullscreen) |cb| cb.func(cb.ctx, w);
-    const w2 = objc.getZig(Window, self_obj) orelse return;
-    if (w2.lights) |*l| l.place(w2.nswindow);
-    if (w2.surface) |s| {
-        s.updateGeometry();
-        s.frame();
-    }
-}
-
-fn keyChanged(self_obj: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) void {
-    const w = objc.getZig(Window, self_obj) orelse return;
-    if (w.lights) |*l| l.place(w.nswindow);
-    if (w.title_bar == .popover and !w.isFocused()) {
-        w.hide();
-        w.resigned_at = CACurrentMediaTime();
-    }
-    if (w.on_key) |cb| cb.func(cb.ctx, w);
-    const w2 = objc.getZig(Window, self_obj) orelse return;
-    const s = w2.surface orelse return;
-    const tok = s.token();
-    @import("ui/surface_keys.zig").keyWindowChanged(s, w2.isFocused());
-    if (!Surface.alive(tok)) return;
-    if (s.visible()) s.requestFrame() else s.frame();
-}
-
-fn shouldClose(self_obj: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) objc.BOOL {
-    const w = objc.getZig(Window, self_obj) orelse return objc.YES;
-    const ask = w.should_close orelse return objc.YES;
-    return if (ask.func(ask.ctx, w)) objc.YES else objc.NO;
-}
-
-fn yes(_: objc.Object, _: objc.SEL) callconv(.c) bool {
-    return true;
-}
-
-/// A borderless NSWindow can't become key or main unless its class says
-/// so, and then it would take no keys.
-const borderless_methods = [_]objc.Method{
-    .{ .name = "canBecomeKeyWindow", .imp = &yes, .types = "B@:" },
-    .{ .name = "canBecomeMainWindow", .imp = &yes, .types = "B@:" },
-};
-
 extern "c" fn CACurrentMediaTime() f64;
-
-fn windowWillClose(self_obj: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) void {
-    const w = objc.getZig(Window, self_obj) orelse return;
-    w.teardown();
-}

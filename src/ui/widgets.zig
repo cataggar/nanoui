@@ -134,7 +134,9 @@ pub const IconOptions = struct {
     rotation: f32 = 0,
 };
 
-/// An SF Symbol: `ui.icon(c, "star.fill", .{ .color = c.theme.accent })`.
+/// An SF Symbol: `ui.icon(c, "star.fill", .{ .color = c.theme.accent })`;
+/// where there are none, nanoui's line icon of that name (`icons.zig`). An
+/// app's own icons (`ui.registerIcons`) are drawn by name everywhere.
 pub fn icon(c: *Context, name: []const u8, opts: IconOptions) void {
     const style: Style = if (opts.frame) |f| .{ .width = .{ .px = f }, .height = .{ .px = f }, .rotation = opts.rotation } else .{ .rotation = opts.rotation };
     _ = c.leaf(style, .{ .icon = .{ .name = name, .size = opts.size, .weight = opts.weight, .color = opts.color orelse c.theme.text } }, null);
@@ -238,10 +240,12 @@ pub fn svg(c: *Context, opts: SvgOptions) bool {
     const cur = if (opts.color != null) Color{ .r = 1, .g = 1, .b = 1 } else opts.current orelse c.theme.text;
     var hasher = std.hash.Wyhash.init(0x5c6);
     hasher.update(opts.key);
+    var base_hasher = hasher;
+    const base_hash = base_hasher.final();
     hasher.update(std.mem.asBytes(&[2]u32{ pw, ph }));
     hasher.update(std.mem.asBytes(&[4]f32{ cur.r, cur.g, cur.b, cur.a }));
     const k = hasher.final();
-    _ = c.text.images.infoSvg(k, opts.bytes, .{ .width = pw, .height = ph, .current = .{ cur.r, cur.g, cur.b, cur.a } }) orelse return false;
+    _ = c.text.images.infoSvg(k, opts.bytes, .{ .width = pw, .height = ph, .current = .{ cur.r, cur.g, cur.b, cur.a }, .base_hash = base_hash }) orelse return false;
     _ = c.leaf(.{ .width = .{ .px = w }, .height = .{ .px = h } }, .{ .image = .{ .key = k, .source = .{ .encoded = opts.bytes }, .opacity = opts.opacity, .tint = opts.color, .snap = true } }, null);
     return true;
 }
@@ -295,6 +299,9 @@ pub const ButtonOptions = struct {
     disabled: bool = false,
     /// An SF Symbol shown before the title (alone if the title is empty).
     icon: []const u8 = "",
+    /// Enabled buttons can take Tab focus and activate with Return or Space.
+    /// Visible keyboard focus uses the configured `Context.focus_ring`.
+    focusable: bool = false,
 };
 
 pub fn button(c: *Context, title: []const u8, opts: ButtonOptions) Interaction {
@@ -322,7 +329,7 @@ pub fn buttonImpl(c: *Context, title: []const u8, opts: ButtonOptions) Interacti
         .control = true,
     }, null);
     defer c.end();
-    var it = c.interact(i, .{});
+    var it = c.interact(i, .{ .focusable = opts.focusable and !opts.disabled });
     c.addA11y(i, .button, if (title.len > 0) title else opts.icon, "", false, !opts.disabled);
     if (opts.disabled) {
         it.clicked = false;
@@ -337,11 +344,11 @@ pub fn buttonImpl(c: *Context, title: []const u8, opts: ButtonOptions) Interacti
         .primary, .danger => {
             const base = if (opts.variant == .primary) th.accent else th.danger;
             n.style.background = base.mix(th.accent_hover, hover * 0.6).mix(Color.black, press * 0.15);
-            fg = th.accent_text;
+            fg = if (opts.variant == .danger) th.danger_text orelse th.accent_text else th.accent_text;
         },
         .secondary => {
             n.style.background = th.surface.mix(th.surface_hover, hover).mix(th.border, press * 0.5);
-            n.style.border = th.border;
+            if (!it.focus_visible or c.focus_ring == null) n.style.border = th.border;
             n.style.shadow = .{ .color = th.shadow.alpha(0.5), .blur = 2, .y = 1 };
         },
         .ghost => {
@@ -356,12 +363,14 @@ pub fn buttonImpl(c: *Context, title: []const u8, opts: ButtonOptions) Interacti
     return it;
 }
 
-/// A checkbox and its label; returns true when toggled.
+/// A checkbox and its label; returns true when toggled. Tab reaches it, and
+/// Return or Space toggles it.
 pub fn checkbox(c: *Context, title: []const u8, value: *bool) bool {
     const th = c.theme;
-    const it = pressable(c, .{ .direction = .row, .gap = 8, .align_items = .center, .control = true }, null);
+    const i = c.open(.{ .direction = .row, .gap = 8, .align_items = .center, .control = true }, null);
     defer c.end();
-    c.addA11y(c.stack.items[c.stack.items.len - 1], .checkbox, title, "", value.*, true);
+    const it = c.interact(i, .{ .focusable = true });
+    c.addA11y(i, .checkbox, title, "", value.*, true);
     if (it.clicked) {
         value.* = !value.*;
         c.changed = true;
@@ -384,15 +393,18 @@ pub fn checkbox(c: *Context, title: []const u8, value: *bool) bool {
     } }, null);
     c.end();
     text(c, title, .{});
+    focusRingOutside(c, i, it, 5);
     return it.clicked;
 }
 
-/// A switch and its label; returns true when toggled.
+/// A switch and its label; returns true when toggled. Tab reaches it, and
+/// Return or Space toggles it.
 pub fn toggle(c: *Context, title: []const u8, value: *bool) bool {
     const th = c.theme;
-    const it = pressable(c, .{ .direction = .row, .gap = 10, .align_items = .center, .control = true }, null);
+    const i = c.open(.{ .direction = .row, .gap = 10, .align_items = .center, .control = true }, null);
     defer c.end();
-    c.addA11y(c.stack.items[c.stack.items.len - 1], .switch_toggle, title, "", value.*, true);
+    const it = c.interact(i, .{ .focusable = true });
+    c.addA11y(i, .switch_toggle, title, "", value.*, true);
     if (it.clicked) {
         value.* = !value.*;
         c.changed = true;
@@ -415,7 +427,28 @@ pub fn toggle(c: *Context, title: []const u8, value: *bool) bool {
     }, .none, null);
     c.end();
     text(c, title, .{});
+    focusRingOutside(c, i, it, 12);
     return it.clicked;
+}
+
+/// Visible keyboard focus drawn just outside box `i`, whose children reach
+/// its edges and would cover a border: `Context.focus_ring` with corners
+/// of `radius`, the layout unmoved.
+fn focusRingOutside(c: *Context, i: u32, it: Interaction, radius: f32) void {
+    if (!it.focus_visible) return;
+    const ring = c.focus_ring orelse return;
+    const r = it.rect orelse return;
+    c.node(i).style.border = null;
+    const out = ring.width + 1;
+    _ = c.leaf(.{
+        .absolute = true,
+        .offset = .{ .x = -out, .y = -out },
+        .width = .{ .px = r.w + 2 * out },
+        .height = .{ .px = r.h + 2 * out },
+        .radius = radius + out,
+        .border = ring.color,
+        .border_width = ring.width,
+    }, .none, null);
 }
 
 pub const SliderOptions = struct {

@@ -442,6 +442,37 @@ test "bundled Cpu pass encoder renders quads and glyphs and matches partial draw
     }
 }
 
+test "the Cpu pass draws a pulse and a spin at the frame's time, and damages what the clock moved" {
+    const bar: gpu.Instance = .{ .rect = .{ 8, 14, 24, 4 }, .color = .{ 1, 1, 1, 1 }, .xf = .{ 0, std.math.pi, 20, 16 }, .pulse = .{ 2, 0, 0, 0 } };
+    var host = try embed.Host.init(testing.allocator, .{ .size = .{ .w = 40, .h = 32 }, .scale = 1, .scan_system_fonts = false });
+    defer host.deinit();
+    const Empty = struct {
+        fn view(_: *@This(), _: *ui.Context) void {}
+    };
+    var empty: Empty = .{};
+    var out = host.frame(ui.View.init(&empty, Empty.view), 0, 0);
+    out.instances = &.{bar};
+    out.clear_color = .black;
+    var buf: [40 * 32 * 4]u8 = undefined;
+    const px: gpu.Pixels = .{ .bytes = &buf, .width = 40, .height = 32 };
+    // At rest the pulse is at its low: nothing shows.
+    out.time = 0;
+    embed.pass.Cpu.draw(out, px);
+    try testing.expectEqual(@as(u8, 0), buf[(16 * 40 + 10) * 4]);
+    // A half turn later it lies as it did, half way through its period: full.
+    out.time = 1;
+    embed.pass.Cpu.draw(out, px);
+    try testing.expect(buf[(16 * 40 + 10) * 4] > 250);
+    // A quarter turn stands it up.
+    out.time = 0.5;
+    embed.pass.Cpu.draw(out, px);
+    try testing.expectEqual(@as(u8, 0), buf[(16 * 40 + 10) * 4]);
+    try testing.expect(buf[(8 * 40 + 20) * 4] > 100);
+    const same = [_]gpu.Instance{bar};
+    try testing.expectEqual(@as(?[4]usize, null), embed.pass.Cpu.damageAt(40, 32, &same, &same, 1, 1, 1));
+    try testing.expect(embed.pass.Cpu.damageAt(40, 32, &same, &same, 1, 0.5, 1) != null);
+}
+
 test "registerFontFace cleans up on Host.deinit and dirty_from_generation detects skipped frames" {
     const font_registry = @import("font_registry.zig");
     {
@@ -523,7 +554,7 @@ test "vector text emits Kind.vector_text instances, batches in PassIterator, and
     const view = ui.View.init(&scene, VectorScene.view);
 
     const out = host.frame(view, 1.0 / 60.0, 0.0);
-    try testing.expectEqual(@as(f32, 13), contract.Kind.vector_text);
+    try testing.expectEqual(@as(f32, 14), contract.Kind.vector_text);
     try testing.expectEqual(@as(u32, 1024), out.vector_glyphs.width);
     try testing.expect(out.vector_glyphs.height >= 16);
     try testing.expect(out.vector_glyphs.used_words > 9);

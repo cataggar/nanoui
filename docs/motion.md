@@ -12,7 +12,28 @@ values, and staggered text. State lives in the `Context` by box id. Nothing
 is allocated per frame on the hot path once the store has its slots, and
 frames are requested only while something is moving.
 
-Reduced motion jumps to the target.
+## Reduce Motion
+
+`ui.motion.frame` settles immediately when either `Context.reduced_motion`
+or `Context.reduce_motion` is set. An active layout transition also
+settles at its destination on the next frame.
+
+`Context.animate`, the low-level scalar interpolator, also returns its
+target at once under either flag, and `kit.spinner` holds still. A
+declarative frame chooses its own transition as well, so a drawer can
+animate its `x` target with one:
+
+```zig
+const drawer = ui.motion.frame(c, .{
+    .target = .{ .x = if (open) 0 else -240 },
+    .transition = .{ .spring = ui.motion.Spring.snappy },
+});
+const panel = ui.div(c).motion(drawer);
+defer panel.end();
+```
+
+For an opacity animation owned by the drawer, add an `opacity` target to
+the same frame and it follows the same policy.
 
 ## Targets
 

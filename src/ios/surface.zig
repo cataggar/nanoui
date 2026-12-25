@@ -12,12 +12,15 @@ const types = @import("../ui/types.zig");
 const metal = @import("../ui/metal.zig");
 const text = @import("../ui/text.zig");
 const frame_mod = @import("../ui/frame.zig");
-const Theme = @import("../ui/theme.zig").Theme;
+const themes = @import("../ui/theme.zig");
+const Theme = themes.Theme;
 const ctx_mod = @import("../ui/context.zig");
 const Context = ctx_mod.Context;
 const ui = @import("../ui/ui.zig");
+const next_frame = @import("../ui/next_frame.zig");
 const Window = @import("window.zig").Window;
 const touch = @import("touch.zig");
+const pencil = @import("pencil.zig");
 const keys = @import("keys.zig");
 const selecting = @import("selecting.zig");
 const handles = @import("../ui/handles.zig");
@@ -25,6 +28,11 @@ const ios_access = @import("access.zig");
 const access = @import("../ui/access.zig");
 const fold = @import("fold.zig");
 const map = @import("map.zig");
+const gpu = @import("../ui/gpu.zig");
+const display = @import("surface_display.zig");
+
+/// Called when the display under the view changes (`Surface.on_display_change`).
+pub const DisplayChange = struct { ctx: ?*anyopaque, func: *const fn (ctx: ?*anyopaque, s: *Surface) void };
 
 extern "c" fn UIAccessibilityIsReduceMotionEnabled() bool;
 extern "c" const NSRunLoopCommonModes: objc.Object;
@@ -52,12 +60,17 @@ pub const Surface = struct {
     pending: bool = false,
     in_frame: bool = false,
     theme_override: ?Theme = null,
+    /// Last view choice. A fixed window theme takes precedence.
+    theme_chosen: ?Theme = null,
+    applied_style: ?objc.NSInteger = null,
     full_bleed: bool,
     /// What the system covers: the view's safe area insets, and the
     /// keyboard's height over the view's bottom.
     insets: types.Edges = .{},
     keyboard: f32 = 0,
     touch: touch.State = .{},
+    /// The Pencil's hover recognizer and double-tap/squeeze interaction.
+    pencil: pencil.Attached = .{},
     selecting: selecting.State = .{},
     keys: keys.State,
     /// VoiceOver's elements, and the system's text size (`access.zig`).
@@ -73,6 +86,12 @@ pub const Surface = struct {
     /// UIKit moves the fold's reserved regions a little after the hinge
     /// reports, with no event of its own: frames read them until then.
     fold_until: f64 = 0,
+    display_info: gpu.DisplayInfo = .{},
+    on_display_change: ?DisplayChange = null,
+
+    pub const setColour = display.setColour;
+    pub const displayInfo = display.displayInfo;
+    pub const readDisplay = display.readDisplay;
 
     /// The surface of `obj`, for one event: pair with `leave`. After a
     /// frame, a handler checks `dead` before touching it again.
@@ -97,7 +116,8 @@ pub const Surface = struct {
         const view_class = objc.defineClass(.{
             .name = "NanoUIView",
             .superclass = "UIView",
-            .methods = &(view_methods ++ touch.methods ++ keys.view_methods ++ ios_access.view_methods ++ map.view_methods ++ selecting.view_methods),
+            .protocols = &.{"UIPencilInteractionDelegate"},
+            .methods = &(view_methods ++ touch.methods ++ pencil.methods ++ keys.view_methods ++ ios_access.view_methods ++ map.view_methods ++ selecting.view_methods),
         });
         const uiview = objc.msg(objc.Object, objc.msg(objc.Object, view_class, "alloc", .{}), "initWithFrame:", .{objc.CGRect{}});
         self.* = .{
@@ -122,6 +142,7 @@ pub const Surface = struct {
         objc.msg(void, layer, "addSublayer:", .{renderer.layer});
         keys.attach(self);
         self.hinge = fold.attach(self);
+        self.pencil = pencil.attach(self);
 
         const link = objc.retain(objc.msg(objc.Object, objc.class("CADisplayLink"), "displayLinkWithTarget:selector:", .{ uiview, objc.sel("displayLinkFired:") }));
         objc.msg(void, link, "setPaused:", .{objc.YES});
@@ -129,7 +150,7 @@ pub const Surface = struct {
         objc.msg(void, link, "addToRunLoop:forMode:", .{ loop, NSRunLoopCommonModes });
         self.display_link = link;
         // Pictures go straight to the GPU: no copy of their atlas in memory.
-        self.text.images.sink = .{ .ctx = &self.renderer, .upload = metal.Renderer.uploadImage };
+        self.text.images.sink = .{ .ctx = &self.renderer, .upload = metal.Renderer.uploadImage, .reuse = metal.Renderer.reuseImages };
         return self;
     }
 
@@ -140,6 +161,7 @@ pub const Surface = struct {
         keys.detach(self);
         if (self.hinge) |h| fold.detach(self, h);
         self.hinge = null;
+        pencil.detach(self, &self.pencil);
         if (self.display_link) |link| {
             // The link retains its target, the view: break the cycle.
             objc.msg(void, link, "invalidate", .{});
@@ -191,6 +213,7 @@ pub const Surface = struct {
         self.text.setScale(self.scale);
         self.renderer.resize(self.size, self.scale);
         fold.read(self);
+        display.readDisplay(self);
     }
 
     /// The screen changed (a fold, a tilt): reads it again and draws.
@@ -218,10 +241,21 @@ pub const Surface = struct {
     }
 
     fn theme(self: *Surface) Theme {
-        if (self.theme_override) |t| return t;
+        if (self.theme_override orelse self.theme_chosen) |t| return t;
         const traits = objc.msg(objc.Object, self.uiview, "traitCollection", .{});
         // UIUserInterfaceStyleDark
         return if (objc.msg(objc.NSInteger, traits, "userInterfaceStyle", .{}) == 2) Theme.dark_theme else Theme.light;
+    }
+
+    fn applyStyle(self: *Surface) void {
+        const chosen = self.theme_override orelse self.theme_chosen;
+        // UIUserInterfaceStyle: unspecified, light, or dark.
+        const style: objc.NSInteger = if (chosen) |t| if (t.dark) 2 else 1 else 0;
+        if (self.applied_style == style) return;
+        const controller = self.window.controller orelse return;
+        self.applied_style = style;
+        objc.msg(void, controller, "setOverrideUserInterfaceStyle:", .{style});
+        objc.msg(void, controller, "setNeedsStatusBarAppearanceUpdate", .{});
     }
 
     fn canDraw(self: *Surface) bool {
@@ -249,10 +283,18 @@ pub const Surface = struct {
         const dt: f32 = if (self.last_frame_time > 0) @floatCast(@min(now - self.last_frame_time, 0.1)) else 1.0 / 60.0;
         self.last_frame_time = now;
         c.reduced_motion = UIAccessibilityIsReduceMotionEnabled();
+        c.display_info = self.display_info;
+        c.surface_colour = self.renderer.colour;
         ios_access.beforeFrame(self);
         c.safe_area = self.safeArea();
         const root: ui.View = if (self.full_bleed) self.view else .init(self, insideSafeArea);
+        self.applyStyle();
         const r = frame_mod.run(c, root, &self.text, &self.instances, self.size, self.scale, access.themed(c, self.theme()), dt, now - self.start_time);
+        if (!self.dead and self.theme_override == null and !themes.sameChoice(self.theme_chosen, c.theme_chosen)) {
+            self.theme_chosen = c.theme_chosen;
+            // Rebuild on the next frame without delivering this frame's input twice.
+            self.pending = true;
+        }
         handles.paint(self.gpa, &self.instances, c);
         @import("../play.zig").paint(self.gpa, &self.instances);
         // Native views (maps) go where their holes are.
@@ -271,21 +313,32 @@ pub const Surface = struct {
         self.renderer.syncSlug(&self.text.slug);
         self.renderer.textures = c.textures.items;
         self.renderer.gradients = c.gradients.items;
+        // Spin and pulse turn and breathe from the frame's clock.
+        self.renderer.time = @floatCast(c.time);
         // The renderer draws into the drawable it is given (on the Mac, the
         // CAMetalDisplayLink's): here, the layer's next one.
         self.renderer.given_drawable = objc.msg(?objc.Object, self.renderer.layer, "nextDrawable", .{});
         self.renderer.draw(self.instances.items, self.text.texture(), self.size, c.theme.background);
-        ios_access.afterFrame(self);
         pool.pop();
         self.in_frame = false;
         // No hover on a touch screen: what changed under a finger already drew.
-        const more = c.animating or r.hot_changed or self.touch.flinging() or self.keys.repeating() or self.foldSettling();
-        self.setRate(if (more or self.pending) null else c.frame_in);
-        self.setPaced(more or c.frame_in != null or self.pending);
+        // In the background the link is paused (`activeChanged`).
+        const more = c.animating or r.hot_changed or self.touch.flinging() or self.keys.repeating() or self.foldSettling() or self.pending;
+        switch (next_frame.after(more, c.frame_in, c.time_driven, true)) {
+            .beat, .none => self.setRate(null),
+            .later => |s| self.setRate(s),
+        }
+        self.setPaced(more or c.frame_in != null or c.time_driven != .none);
         if (!c.animating) self.last_frame_time = 0;
         // After the pace: the keyboard coming or going asks for a frame.
         keys.syncFocus(self);
         selecting.afterFrame(self);
+        if (!self.dead) {
+            // Sync responder state first so accessibilityTextInputResponder is live on focus frames.
+            const a_pool = objc.Pool.push();
+            defer a_pool.pop();
+            ios_access.afterFrame(self);
+        }
     }
 
     /// The app's view inside the safe area; the view sees none left.
@@ -333,6 +386,7 @@ pub const Surface = struct {
         }
         self.depth += 1;
         defer self.leave();
+        display.displayChanged(self);
         if (self.pending) self.frame();
     }
 };
@@ -365,8 +419,9 @@ fn traitsChanged(obj: objc.Object, _: objc.SEL, previous: ?objc.Object) callconv
     objc.msgSuper(void, obj, objc.class("UIView"), "traitCollectionDidChange:", .{previous});
     const s = Surface.enter(obj) orelse return;
     defer s.leave();
-    // Dark mode, or the screen's scale (another display).
+    // Dark mode, or the screen's scale/gamut (another display).
     s.updateGeometry();
+    display.displayChanged(s);
     s.requestFrame();
 }
 
@@ -378,6 +433,7 @@ fn didMoveToWindow(obj: objc.Object, _: objc.SEL) callconv(.c) void {
     // Keys from a hardware keyboard come to the first responder.
     keys.takeKeys(s);
     s.updateGeometry();
+    display.displayChanged(s);
     s.frame();
 }
 

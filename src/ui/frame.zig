@@ -22,9 +22,12 @@ pub const Result = struct {
     retained: bool = false,
 };
 
-pub fn run(c: *Context, view: View, ts: *text.TextSystem, instances: *std.ArrayList(gpu.Instance), size: types.Size, scale: f32, theme: Theme, dt: f32, time: f64) Result {
+pub fn run(c: *Context, view: View, ts: *text.TextSystem, instances: *std.ArrayList(gpu.Instance), size: types.Size, scale: f32, host_theme: Theme, dt: f32, time: f64) Result {
+    var theme = host_theme;
+    theme.font = theme.font orelse view.font_defaults.proportional;
+    theme.mono_font = theme.mono_font orelse view.font_defaults.monospace;
     defer if (view.after_frame) |after| after(view.ptr, c);
-    if (retain.shift(c, instances, size, scale)) {
+    if (retain.shift(c, instances, size, scale, theme)) {
         c.stats.retained = true;
         c.stats.build_ms = 0;
         c.stats.layout_ms = 0;
@@ -61,16 +64,45 @@ pub fn run(c: *Context, view: View, ts: *text.TextSystem, instances: *std.ArrayL
     };
     @import("scroll_x.zig").takeScrollX(c);
     c.overlay.resetFrame();
+    const original_focus = c.focus;
+    const a11y_target = c.input.a11y_press;
     c.begin();
     var passes: u32 = 0;
     while (true) : (passes += 1) {
         view.build(view.ptr, c);
+        c.work.builds += 1;
         @import("tooltip.zig").flush(c);
         @import("popover.zig").flushInput(c);
         if (c.stack.items.len != 1)
             std.debug.panic("nanoui: {d} box(es) left open: every column, row, card, scroll and pressable needs an end", .{c.stack.items.len - 1});
+        // An accessibility target from the last frame may have disappeared.
+        if (a11y_target != 0 and c.focus == a11y_target and original_focus != a11y_target and
+            std.mem.indexOfScalar(u64, c.focusable_ids.items, a11y_target) == null and
+            std.mem.indexOfScalar(u64, c.focusable_ids.items, original_focus) != null)
+        {
+            c.focus = original_focus;
+            c.changed = true;
+        }
         if ((!c.changed and !c.input.pendingKeys()) or passes >= 3) break;
+        // Each build starts from the window's theme, as the first did, not
+        // from the one the last build left: a view that makes its theme
+        // from `c.theme` would otherwise make it again on top of itself.
+        c.theme = theme;
         c.rebuild();
+    }
+    // Resolve the default after building so a view's final theme colors the
+    // entire surface. An explicit root background takes precedence.
+    //
+    // `root_alpha` is the one thing a window's backdrop adds: the root still
+    // gets a background, at the tint's alpha, so raising it washes the frame
+    // over the material instead of leaving the root empty. At 0 it is left
+    // unset, letting the system material show through.
+    if (c.node(0).style.background == null) {
+        if (!c.transparent_root) {
+            c.node(0).style.background = c.theme.background;
+        } else if (c.root_alpha > 0) {
+            c.node(0).style.background = c.theme.background.alpha(c.root_alpha);
+        }
     }
 
     // Copy with no field's selection to take: the page's selection.
@@ -82,14 +114,19 @@ pub fn run(c: *Context, view: View, ts: *text.TextSystem, instances: *std.ArrayL
     layout.arrange(c, 0, .{ .w = size.w, .h = size.h });
     @import("popover.zig").arrangeAnchored(c);
     if (c.pixel_snap) layout.snapToPixels(c);
-    std.mem.swap(std.AutoHashMapUnmanaged(u64, types.Rect), &c.prev_rects, &c.rects);
+    c.work.layouts += 1;
+    std.mem.swap(@TypeOf(c.rects), &c.prev_rects, &c.rects);
     c.rects.clearRetainingCapacity();
-    for (c.nodes.items) |n| {
+    const has_cap = blk: {
+        c.rects.ensureTotalCapacity(c.gpa, @intCast(c.nodes.items.len)) catch break :blk false;
+        break :blk true;
+    };
+    for (c.nodes.items) |*n| {
         if (n.layout_dependent) {
             const previous = c.prev_rects.get(n.id);
             if (previous == null or previous.?.w != n.rect.w or previous.?.h != n.rect.h) c.animating = true;
         }
-        c.rects.put(c.gpa, n.id, n.rect) catch {};
+        if (has_cap) c.rects.putAssumeCapacity(n.id, n.rect) else c.rects.put(c.gpa, n.id, n.rect) catch {};
     }
     for (c.stage_nodes[0..c.stage_count], 0..) |nidx, si| {
         if (nidx < c.nodes.items.len) c.stage_rects[si] = c.nodes.items[nidx].rect;
@@ -100,43 +137,27 @@ pub fn run(c: *Context, view: View, ts: *text.TextSystem, instances: *std.ArrayL
     ts.images.reset_during_frame = false;
     selection.beginPaint(c);
     paint.paint(c, instances);
+    c.work.paints += 1;
     const atlas_r1 = ts.atlas.reset_during_frame;
-    const images_r1 = ts.images.reset_during_frame;
     const slug_r1 = ts.slug.reset_during_frame;
-    if (atlas_r1 or images_r1 or slug_r1) {
-        // An atlas filled up and was reset: earlier sprites are stale.
+    if (atlas_r1 or slug_r1 or ts.images.reset_during_frame) {
+        // An atlas filled up and was reset: earlier sprites are stale. The
+        // pictures' flag stays set, for a frame moves them only once
+        // (`images_room.zig`).
         ts.atlas.reset_during_frame = false;
-        ts.images.reset_during_frame = false;
         ts.slug.clearResetFlag();
-        c.next_hits.clearRetainingCapacity();
-        selection.beginPaint(c);
-        paint.paint(c, instances);
+        repaint(c, instances);
         const atlas_r2 = ts.atlas.reset_during_frame;
-        const images_r2 = ts.images.reset_during_frame;
         const slug_r2 = ts.slug.reset_during_frame;
         if (slug_r2) {
             // Single frame exceeded 4 MiB of vector glyphs: fall back to bitmap text so no stale blob is drawn.
             c.slug_overflow_fallback = true;
             ts.atlas.reset_during_frame = false;
-            ts.images.reset_during_frame = false;
             ts.slug.clearResetFlag();
-            c.next_hits.clearRetainingCapacity();
-            selection.beginPaint(c);
-            paint.paint(c, instances);
-            if (ts.atlas.reset_during_frame or ts.images.reset_during_frame) {
-                const ar3 = ts.atlas.reset_during_frame;
-                const ir3 = ts.images.reset_during_frame;
-                ts.atlas.reset_during_frame = false;
-                ts.images.reset_during_frame = false;
-                c.next_hits.clearRetainingCapacity();
-                selection.beginPaint(c);
-                paint.paint(c, instances);
-                ts.atlas.reset_during_frame = ts.atlas.reset_during_frame or ar3;
-                ts.images.reset_during_frame = ts.images.reset_during_frame or ir3;
-            }
+            repaint(c, instances);
+            if (ts.atlas.reset_during_frame) repaint(c, instances);
         }
         ts.atlas.reset_during_frame = ts.atlas.reset_during_frame or atlas_r1 or atlas_r2;
-        ts.images.reset_during_frame = ts.images.reset_during_frame or images_r1 or images_r2;
         if (slug_r1 or slug_r2) ts.slug.reset_during_frame = true;
     }
     selection.afterPaint(c);
@@ -155,6 +176,13 @@ pub fn run(c: *Context, view: View, ts: *text.TextSystem, instances: *std.ArrayL
     // A nested burst may outlive the build-pass budget: wake another frame.
     if (c.input.pendingKeys()) c.animating = true;
     c.stats.retained = false;
-    retain.store(c, instances);
+    retain.store(c, instances, theme);
     return .{ .hot_changed = c.hot != hot_before };
+}
+
+fn repaint(c: *Context, instances: *std.ArrayList(gpu.Instance)) void {
+    c.next_hits.clearRetainingCapacity();
+    selection.beginPaint(c);
+    paint.paint(c, instances);
+    c.work.paints += 1;
 }

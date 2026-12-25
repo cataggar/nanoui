@@ -15,7 +15,11 @@ const gpu = @import("gpu.zig");
 const glass = @import("glass.zig");
 const pic = @import("raster_picture.zig");
 const group = @import("raster_group.zig");
+const spin_pulse = @import("spin_pulse.zig");
 pub const freeLayers = group.freeLayers;
+
+/// The shaders' `time` uniform. Spin and pulse read it; set it before `draw`.
+pub var time: f32 = 0;
 
 /// The glyph atlas, as the shader samples it: one byte per texel.
 pub const Mask = struct {
@@ -166,7 +170,9 @@ const Band = struct {
     }
 };
 
-pub const damage = xform.damage;
+const damage_side = @import("raster_damage.zig");
+pub const damage = damage_side.damage;
+pub const damageAt = damage_side.damageAt;
 pub const unmatrix = xform.unmatrix;
 pub const pixelAt = xform.pixelAt;
 pub const unrotate = xform.unrotate;
@@ -187,7 +193,7 @@ pub fn drawOnePtr(out: gpu.Pixels, i: *const gpu.Instance, mask: *const Mask, pi
     if (b[2] <= b[0] or b[3] <= b[1]) return;
     if (i.kind == gpu.Kind.text) return @import("raster_glyph.zig").glyph(out, i, mask, scale, b);
     if (i.kind == gpu.Kind.vector_text) return raster_slug.vectorGlyph(out, i, mask, scale, b);
-    if (i.kind == gpu.Kind.image) {
+    if (i.kind == gpu.Kind.image or i.kind == gpu.Kind.color_text) {
         const src = Source.atlas(pictures);
         return pic.picture(out, i, &src, scale, b);
     }
@@ -268,7 +274,8 @@ pub fn cornerSdf(px: f32, py: f32, hw: f32, hh: f32, r_in: f32) [2]f32 {
 
 /// How much of the pixel at `wx`, `wy` the instance's clip lets through:
 /// all of it, but in the clip's rounded corners (as the shader's
-/// `clip_cover`).
+/// `clip_cover`). Pulse alpha is not this: the shader multiplies
+/// `v_pulse_alpha` separately, as `clipAndPulse` does here.
 pub inline fn clipCover(i: *const gpu.Instance, wx: f32, wy: f32, inv: f32) f32 {
     if (i.clip_round == 0) return 1;
     const round = gpu.clipCorners(i.clip_round);
@@ -287,6 +294,11 @@ pub inline fn clipCover(i: *const gpu.Instance, wx: f32, wy: f32, inv: f32) f32 
     const aa = @max(sd[1] * inv, 0.0001) * 0.5;
     return 1 - smoothstep(-aa, aa, sd[0]);
 }
+/// Clip coverage times the pulse's alpha, as the shaders' `clip_cover * v_pulse_alpha`.
+pub inline fn clipAndPulse(i: *const gpu.Instance, wx: f32, wy: f32, inv: f32) f32 {
+    return clipCover(i, wx, wy, inv) * spin_pulse.pulse(i, time).alpha;
+}
+
 fn mixColor(a: [4]f32, b: [4]f32, t_in: f32) [4]f32 {
     const t = std.math.clamp(t_in, 0, 1);
     return .{ a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t };
@@ -380,7 +392,7 @@ fn quad(out: gpu.Pixels, i: *const gpu.Instance, gradients: []const [4]f32, scal
                 }
                 const pxl = u[0] - cx;
                 const py = u[1] - cy;
-                const cut = clipCover(i, landed[0], landed[1], inv);
+                const cut = clipAndPulse(i, landed[0], landed[1], inv);
                 if ((inner_y and @abs(pxl) < hw - edge_pad) or (edge_inner_y and @abs(pxl) < hw - solid)) {
                     const a = c[3] * cut;
                     blend(out.bytes, row + x * 4, c[0] * a, c[1] * a, c[2] * a, a);
@@ -427,7 +439,7 @@ fn pane(out: gpu.Pixels, i: *const gpu.Instance, scale: f32, b: [4]usize) void {
             const wx = (@as(f32, @floatFromInt(x)) + 0.5) * inv;
             const sd = roundedBox(wx - i.rect[0] - hw, wy - i.rect[1] - hh, hw, hh, r);
             const aa = @max(sd[1] * inv, 0.0001) * 0.5;
-            const k = (1 - smoothstep(-aa, aa, sd[0])) * clipCover(i, wx, wy, inv) * i.uv[2];
+            const k = (1 - smoothstep(-aa, aa, sd[0])) * clipAndPulse(i, wx, wy, inv) * i.uv[2];
             if (k <= 0) continue;
             const c = glass.color(i, im, @as(f32, @floatFromInt(x)) + 0.5, @as(f32, @floatFromInt(y)) + 0.5, scale);
             blend(out.bytes, row + x * 4, c[0] * k, c[1] * k, c[2] * k, k);
@@ -445,49 +457,72 @@ fn shadow(out: gpu.Pixels, i: *const gpu.Instance, scale: f32, b: [4]usize) void
     const r: f32 = if (i.radius < 0) -r_abs else r_abs;
     const sigma = @max(i.border_width, 0.25);
     const inv = 1 / scale;
-    const rot = xform.hasTransform(i);
-    for (b[1]..b[3]) |y| {
-        const wy = (@as(f32, @floatFromInt(y)) + 0.5) * inv;
-        const row = y * out.width * 4;
-        var sr: shapes.ShadowRow = undefined;
-        if (!rot) {
-            sr = shapes.shadowRow(wy - cy, hw, hh, r, sigma);
-            if (sr.step == 0) continue;
-        }
-        for (b[0]..b[2]) |x| {
-            const wx = (@as(f32, @floatFromInt(x)) + 0.5) * inv;
-            var landed: [2]f32 = .{ wx, wy };
-            var pxl: f32 = wx - cx;
-            var py: f32 = wy - cy;
-            var sa: f32 = undefined;
-            if (rot) {
+    const knockout = i.kind == gpu.Kind.shadow_out;
+    if (xform.hasTransform(i)) {
+        for (b[1]..b[3]) |y| {
+            const wy = (@as(f32, @floatFromInt(y)) + 0.5) * inv;
+            const row = y * out.width * 4;
+            for (b[0]..b[2]) |x| {
+                const wx = (@as(f32, @floatFromInt(x)) + 0.5) * inv;
                 var up: [2]f32 = undefined;
+                var landed: [2]f32 = .{ wx, wy };
                 if (i.turn[0] != 0 or i.vel[2] == 2.0) {
                     const pt = xform.inverseFrame(.{ wx, wy }, i) orelse continue;
                     if (!xform.inClip(i, pt.landed)) continue;
                     up = pt.unrot;
                     landed = pt.landed;
-                } else {
-                    up = unrotate(i, wx, wy);
+                } else up = unrotate(i, wx, wy);
+                const pxl = up[0] - cx;
+                const py = up[1] - cy;
+                var a = shapes.shadowAlpha(pxl, py, hw, hh, r, sigma) * c[3] * clipAndPulse(i, landed[0], landed[1], inv);
+                // Knocked out: nothing inside the box (`uv` its offset from the shadow's rect).
+                if (knockout) {
+                    const s = i.uv[2];
+                    const rb: f32 = if (r < 0) -@max(-r - s, 0) else @max(r - s, 0);
+                    a *= std.math.clamp(cornerSdf(pxl - i.uv[0], py - i.uv[1], @max(hw - s, 0), @max(hh - s, 0), rb)[0] + 0.5, 0, 1);
                 }
-                pxl = up[0] - cx;
-                py = up[1] - cy;
-                sa = shapes.shadowAlpha(pxl, py, hw, hh, r, sigma);
-            } else {
-                sa = shapes.shadowRowAlpha(&sr, pxl);
+                if (a > 0) a = std.math.clamp(a + shapes.shadowDither(x, y), 0, 1);
+                blend(out.bytes, row + x * 4, c[0] * a, c[1] * a, c[2] * a, a);
             }
-            const cut = clipCover(i, landed[0], landed[1], inv);
-            if (cut <= 0) continue;
-            var a = sa * c[3] * cut;
-            // Knocked out: nothing inside the box (`uv` its offset from the shadow's rect).
-            if (i.kind == gpu.Kind.shadow_out) {
+        }
+        return;
+    }
+    const has_round_clip = i.clip_round != 0;
+    const step4: shapes.F4 = .{ 0, inv, inv * 2, inv * 3 };
+    const pulse = spin_pulse.pulse(i, time).alpha;
+    const c3: shapes.F4 = @splat(c[3] * pulse);
+    for (b[1]..b[3]) |y| {
+        const wy = (@as(f32, @floatFromInt(y)) + 0.5) * inv;
+        const py = wy - cy;
+        const srow = shapes.ShadowRow.init(py, hw, hh, r, sigma) orelse continue;
+        const row = y * out.width * 4;
+        var x = b[0];
+        if (!has_round_clip and !knockout) {
+            while (x + 4 <= b[2]) : (x += 4) {
+                const wx0 = (@as(f32, @floatFromInt(x)) + 0.5) * inv;
+                const a4 = srow.eval4(@as(shapes.F4, @splat(wx0 - cx)) + step4) * c3;
+                inline for (0..4) |lane| {
+                    var a = a4[lane];
+                    if (a > 0) {
+                        a = std.math.clamp(a + shapes.shadowDither(x + lane, y), 0, 1);
+                        blend(out.bytes, row + (x + lane) * 4, c[0] * a, c[1] * a, c[2] * a, a);
+                    }
+                }
+            }
+        }
+        while (x < b[2]) : (x += 1) {
+            const wx = (@as(f32, @floatFromInt(x)) + 0.5) * inv;
+            const pxl = wx - cx;
+            var a = srow.evalScalar(pxl) * c[3] * (if (has_round_clip) clipAndPulse(i, wx, wy, inv) else pulse);
+            if (knockout) {
                 const s = i.uv[2];
                 const rb: f32 = if (r < 0) -@max(-r - s, 0) else @max(r - s, 0);
                 a *= std.math.clamp(cornerSdf(pxl - i.uv[0], py - i.uv[1], @max(hw - s, 0), @max(hh - s, 0), rb)[0] + 0.5, 0, 1);
             }
-            if (a <= 0) continue;
-            a = std.math.clamp(a + shapes.shadowDither(x, y), 0, 1);
-            if (a > 0) blend(out.bytes, row + x * 4, c[0] * a, c[1] * a, c[2] * a, a);
+            if (a > 0) {
+                a = std.math.clamp(a + shapes.shadowDither(x, y), 0, 1);
+                blend(out.bytes, row + x * 4, c[0] * a, c[1] * a, c[2] * a, a);
+            }
         }
     }
 }

@@ -29,6 +29,7 @@ pub const jump = motion_legacy.jump;
 pub const Interaction = ctx_mod.Interaction;
 pub const Waker = ctx_mod.Waker;
 pub const FrameStats = ctx_mod.FrameStats;
+pub const WorkCounts = ctx_mod.WorkCounts;
 pub const frame_log = @import("frame_log.zig");
 pub const FrameLog = frame_log.FrameLog;
 pub const contract = @import("contract.zig");
@@ -36,11 +37,20 @@ pub const embed = @import("embed.zig");
 pub const Surface = if (!@import("../backend.zig").is_embed and @import("builtin").os.tag == .macos) @import("surface.zig").Surface else void;
 pub const KeysReleased = if (!@import("../backend.zig").is_embed and @import("builtin").os.tag == .macos) @import("surface.zig").KeysReleased else void;
 pub const Shortcut = ctx_mod.Shortcut;
+/// The Edit menu's Undo and Redo for a view's own steps (`Context.offerUndo`).
+pub const UndoOffer = @import("undo_offer.zig").UndoOffer;
+pub const UndoStep = @import("undo_offer.zig").UndoStep;
+pub const UndoItem = @import("undo_offer.zig").UndoItem;
+pub const undoShortcut = @import("undo_offer.zig").undoShortcut;
 /// A text field's editing keys: the system's, Emacs's or Vim's.
 pub const Keymap = @import("keymap.zig").Keymap;
 /// The system's editing commands (Option-Delete, Command-Left…), as `TextOp`s.
 pub const Command = @import("input.zig").Command;
 pub const TextOp = @import("input.zig").TextOp;
+pub const FocusedText = ctx_mod.FocusedText;
+pub const TextReveal = @import("input.zig").TextReveal;
+pub const text_services = @import("text_services.zig");
+pub const text_spell = @import("text_spell.zig");
 pub const Cursor = ctx_mod.Cursor;
 pub const Theme = @import("theme.zig").Theme;
 pub const A11yRole = ctx_mod.A11yRole;
@@ -74,6 +84,7 @@ pub const GridPlacement = types.GridPlacement;
 pub const Style = types.Style;
 pub const Pulse = types.Pulse;
 pub const TextStyle = types.TextStyle;
+pub const TextAlign = types.TextAlign;
 pub const WrapRule = types.WrapRule;
 pub const BaselineRule = types.BaselineRule;
 pub const GlyphSnap = types.GlyphSnap;
@@ -212,6 +223,10 @@ pub const GradientStop = types.GradientStop;
 pub const ImageOptions = widgets.ImageOptions;
 /// Where a picture comes from: encoded bytes, or premultiplied BGRA pixels.
 pub const ImageSource = @import("images.zig").Source;
+/// Decodes a picture as `ui.image` does, on any thread: an app decodes on its
+/// worker and draws the result through `.pixels`.
+pub const decodeImage = @import("images_decode.zig").load;
+pub const DecodedImage = @import("images.zig").Decoded;
 pub const svg = widgets.svg;
 /// A font the app brings, found by family name (`Theme.font`, …).
 pub const registerFont = @import("font_registry.zig").register;
@@ -238,6 +253,10 @@ pub const Span = types.Span;
 pub const heading = widgets.heading;
 pub const icon = widgets.icon;
 pub const IconOptions = widgets.IconOptions;
+/// Icons the app brings, drawn by `icon` by name on every platform.
+pub const registerIcons = @import("icon_set.zig").register;
+pub const IconSource = @import("icon_set.zig").IconSource;
+pub const IconSetOptions = @import("icon_set.zig").Options;
 pub const label = widgets.label;
 pub const button = widgets.button;
 pub const ButtonOptions = widgets.ButtonOptions;
@@ -251,6 +270,11 @@ pub const badge = widgets.badge;
 pub const kbd = widgets.kbd;
 pub const textField = textfield.textField;
 pub const TextFieldOptions = textfield.Options;
+/// The box a text or a symbol takes, as layout sizes it, before the frame
+/// is laid out (`measure_text.zig`).
+pub const measureText = @import("measure_text.zig").measureText;
+pub const measureIcon = @import("measure_text.zig").measureIcon;
+pub const TextSize = @import("measure_text.zig").TextSize;
 pub const TextBuffer = textfield.TextBuffer;
 pub const TextFieldResult = textfield.Result;
 pub const TextFieldCaret = textfield.Caret;
@@ -291,14 +315,23 @@ pub const ListOptions = @import("list.zig").Options;
 pub const ListRows = @import("list.zig").Rows;
 pub const Tester = @import("tester.zig").Tester;
 pub const TesterOptions = @import("tester.zig").Options;
+pub const TesterShared = @import("tester.zig").Shared;
 pub const textArea = @import("textarea.zig").textArea;
 pub const AreaOptions = @import("textarea.zig").AreaOptions;
 /// Focuses the field built next (`c.focusNext`), selecting all its text if asked.
 pub const focusNext = @import("context_hooks.zig").focusNext;
+/// The id of the box with the keyboard, or 0 (`c.focusedId`).
+pub const focusedId = @import("context_hooks.zig").focusedId;
+/// Gives the keyboard to the box with an id, or to none with 0, as a click would (`c.focusId`).
+pub const focusId = @import("context_hooks.zig").focusId;
+/// Whether the box with an id was a Tab stop in the last frame (`c.wasFocusable`).
+pub const wasFocusable = @import("context_hooks.zig").wasFocusable;
 /// A drag inside the window carrying the app's value from box to box,
 /// across panels (`drag_payload.zig`): `dragSource` on the box it starts
 /// from, `dragOver`/`dropTarget` on where it may land.
 pub const dragSource = @import("drag_payload.zig").dragSource;
+pub const dragSourceWith = @import("drag_payload.zig").dragSourceWith;
+pub const DragSourceOptions = @import("drag_payload.zig").Options;
 pub const dragOver = @import("drag_payload.zig").dragOver;
 pub const dropTarget = @import("drag_payload.zig").dropTarget;
 pub const dragging = @import("drag_payload.zig").dragging;
@@ -317,10 +350,18 @@ pub const scrollToEnd = @import("scroll_x.zig").scrollToEnd;
 pub const markdown = @import("markdown.zig");
 /// What a drop from another app brought (`Context.dropAt`).
 pub const Drop = @import("input.zig").Drop;
+pub const Swipe = @import("input.zig").Swipe;
+pub const trackSwipe = @import("swipe.zig").track;
 pub const MouseButton = @import("input.zig").Button;
 pub const ScrollPhase = @import("input.zig").ScrollPhase;
 /// A pen's pressure, tilt and buttons (`Input.pen`, `pen.zig`).
 pub const Pen = @import("pen.zig").Pen;
+/// A pen's samples between frames, its predicted points and an Apple
+/// Pencil's gestures (`Input.pen_samples`, `pen_samples.zig`).
+pub const PenSample = @import("pen_samples.zig").Sample;
+pub const PenGesture = @import("pen_samples.zig").Gesture;
+pub const PenAction = @import("pen_samples.zig").Action;
+pub const penDraws = @import("pen_samples.zig").draws;
 /// Offscreen pixels a CPU window reuses (`canvas.zig`).
 pub const PixelCanvas = @import("canvas.zig").Canvas;
 /// CPU raster (Linux/Windows). `raster.shapes.shadow_samples` is 8 to match Metal.
@@ -328,12 +369,26 @@ pub const raster = @import("raster.zig");
 
 /// What a window of native UI shows: `build` runs on every frame.
 pub const View = struct {
+    pub const FontDefaults = struct {
+        proportional: ?[]const u8 = null,
+        monospace: ?[]const u8 = null,
+    };
+
     ptr: *anyopaque,
     build: *const fn (ptr: *anyopaque, c: *Context) void,
     /// Called once after a completed CPU frame, including retained scroll
     /// frames. Does not imply GPU completion or presentation; must not
     /// mutate the UI tree.
     after_frame: ?*const fn (ptr: *anyopaque, c: *Context) void = null,
+    /// Fallback families when the active theme supplies no family. Keep these
+    /// strings valid for the lifetime of the mounted view.
+    font_defaults: FontDefaults = .{},
+
+    pub fn withFontDefaults(self: View, defaults: FontDefaults) View {
+        var view = self;
+        view.font_defaults = defaults;
+        return view;
+    }
 
     /// `View.init(&state, State.view)` where `fn view(s: *State, c: *ui.Context) void`.
     pub fn init(ptr: anytype, comptime build_fn: fn (@TypeOf(ptr), *Context) void) View {
@@ -352,10 +407,8 @@ pub const View = struct {
 test {
     const backend = @import("../backend.zig");
     const os = @import("builtin").os.tag;
-    _ = contract;
-    _ = embed;
-    _ = @import("slug_store.zig");
-    _ = @import("tests_embed.zig");
+    // The embeddable host, vector text, the grid, popovers and menus.
+    _ = @import("tests_embeddable.zig");
     _ = @import("tests_shader_sync.zig");
     _ = @import("tests_ruler.zig");
     // The one press in flight: a second button ignored, a stale press replaced.
@@ -368,6 +421,7 @@ test {
     _ = @import("tests_context_parity.zig");
     _ = @import("tests_tooltip_parity.zig");
     _ = @import("tests_text_parity.zig");
+    _ = @import("tests_glyph_fallback.zig");
     _ = @import("tests_paint_parity.zig");
     _ = @import("tests_textfield_parity.zig");
     _ = @import("tests_live_theme.zig");
@@ -380,7 +434,16 @@ test {
     _ = @import("tests_scroll_x.zig");
     _ = @import("tests_a11y_adjust.zig");
     _ = @import("tests_access.zig");
+    _ = @import("tests_access_announce.zig");
+    _ = @import("tests_access_modal.zig");
+    _ = @import("tests_access_range.zig");
+    _ = @import("tests_access_attrs.zig");
+    _ = @import("tests_access_caret.zig");
+    _ = @import("tests_access_spelling.zig");
+    _ = @import("access_document.zig");
+    _ = @import("text_spell.zig");
     _ = @import("tests_text_select.zig");
+    _ = @import("tests_caret_affinity.zig");
     _ = @import("tests_shadow_x.zig");
     _ = @import("tests_text_style.zig");
     _ = @import("tests_text_extras.zig");
@@ -388,6 +451,7 @@ test {
     _ = @import("tests_turn.zig");
     _ = @import("tests_transform.zig");
     _ = @import("tests_settle.zig");
+    _ = @import("tests_tester_shared.zig");
     _ = types;
     _ = device;
     _ = @import("panes.zig");
@@ -402,6 +466,7 @@ test {
     _ = @import("tests_scroll_api.zig");
     _ = @import("markdown.zig");
     _ = @import("tests_tester_verbs.zig");
+    _ = @import("wake_trace.zig");
     _ = @import("tester_script.zig");
     _ = @import("tests_gradient.zig");
     _ = @import("layout.zig");
@@ -409,9 +474,11 @@ test {
     _ = @import("textfield_tests.zig");
     _ = @import("tests_frame_part.zig");
     _ = @import("tests.zig");
+    _ = @import("tests_grow.zig");
     _ = @import("tests_keymap.zig");
     _ = @import("tests_multiline.zig");
     _ = @import("tests_handles.zig");
+    _ = @import("tap_menu.zig");
     _ = @import("tests_texture.zig");
     _ = @import("tests_texture_affine.zig");
     _ = @import("tests_texture_color.zig");
@@ -420,11 +487,13 @@ test {
     if (!backend.is_embed) {
         _ = @import("tests_hdr_surface.zig");
         _ = @import("tests_gpu_hook.zig");
+        _ = @import("tests_encode_into.zig");
     }
     _ = @import("color.zig");
     _ = @import("ui_gpu.zig");
     _ = @import("tests_hole.zig");
     _ = @import("tests_canvas.zig");
+    _ = @import("tests_pen.zig");
     _ = @import("triangulate.zig");
     _ = @import("tests_motion_more.zig");
     _ = @import("tests_roll.zig");
@@ -441,8 +510,9 @@ test {
         _ = @import("tests_wrap.zig");
     }
     _ = @import("raster.zig");
+    _ = @import("spin_pulse.zig");
     _ = @import("tests_raster.zig");
-    _ = @import("tests_slug.zig");
+    _ = @import("tests_spin_pulse.zig");
     _ = @import("tests_raster_groups.zig");
     _ = @import("raster_group.zig");
     _ = @import("glass.zig");
@@ -456,6 +526,7 @@ test {
     if (os == .linux and (!backend.is_embed or backend.current == .opengl or backend.current == .gles)) _ = @import("tests_opengl.zig");
     _ = @import("tt/raster.zig");
     _ = @import("tt/tests.zig");
+    _ = @import("tt/tests_collection.zig");
     _ = @import("tt/tests_decode.zig");
     _ = @import("tt/brotli.zig");
     _ = @import("font_registry.zig");
@@ -465,46 +536,57 @@ test {
     _ = @import("jpeg_decode.zig");
     _ = @import("gif_decode.zig");
     _ = @import("images.zig");
+    _ = @import("images_decode.zig");
+    _ = @import("images_room.zig");
     _ = @import("tests_images.zig");
+    _ = @import("tests_images_scroll.zig");
+    _ = @import("tests_images_room.zig");
+    _ = @import("tests_image_decode.zig");
     if (!@import("text.zig").portable) _ = @import("tests_image_orientation.zig");
     _ = @import("pacing.zig");
+    _ = @import("next_frame.zig");
     _ = @import("svg.zig");
     _ = @import("tests_svg.zig");
     _ = @import("tests_truncate.zig");
+    _ = @import("tests_measure_text.zig");
+    _ = @import("tests_focus_id.zig");
+    _ = @import("tests_field_label.zig");
     if (!backend.is_embed and @import("dwrite.zig").enabled) _ = @import("tests_dwrite.zig");
-    if (os == .windows and (!backend.is_embed or backend.current == .d3d11)) {
-        _ = @import("tests_d3d11.zig");
-        _ = @import("tests_d3d11_texture.zig");
-        // An app's D3D11 textures: the shared device, the colour stage, the slots.
-        _ = @import("tests_d3d11_video.zig");
-        _ = @import("d3d11_device.zig");
-        _ = @import("d3d11_video.zig");
-        _ = @import("d3d11_texture.zig");
-        // An extended (scRGB) frame: the compose and the plane (Windows only).
-        _ = @import("tests_d3d11_hdr.zig");
-        _ = @import("d3d11_hdr.zig");
-    }
+    if (os == .windows and (!backend.is_embed or backend.current == .d3d11)) _ = @import("tests_d3d11_all.zig");
     _ = @import("icons.zig");
+    _ = @import("icon_set.zig");
+    _ = @import("tests_icon_set.zig");
     _ = @import("frame_pace.zig");
     _ = keys;
     _ = @import("tests_textedit.zig");
+    _ = @import("tests_textedit_history.zig");
+    _ = @import("undo_offer.zig");
+    _ = @import("tests_undo_offer.zig");
     _ = @import("tests_field.zig");
     _ = @import("text_selection.zig");
     _ = @import("tests_text_selection.zig");
     _ = @import("tests_input.zig");
     _ = @import("tests_key_up.zig");
     _ = @import("tests_backtab.zig");
+    _ = @import("tests_shortcut_digit.zig");
+    _ = @import("tests_toggle_focus.zig");
     _ = @import("retain.zig");
-    _ = @import("layout_grid.zig");
-    _ = @import("tests_grid.zig");
+    _ = @import("layout_wrap.zig");
+    _ = @import("tests_layout.zig");
     _ = @import("tests_after_frame.zig");
-    _ = @import("popover.zig");
-    _ = @import("menu_popup.zig");
-    _ = @import("tests_popover.zig");
-    _ = @import("tests_menu_popup.zig");
-    _ = image_cache;
+    _ = @import("tests_retain_gates.zig");
+    _ = @import("tests_theme_rebuild.zig");
     if (!backend.is_embed and os == .macos) {
         _ = @import("tests_menu.zig");
         _ = @import("tests_a11y.zig");
     }
+}
+
+test {
+    _ = @import("swipe.zig");
+    _ = @import("pen_samples.zig");
+    _ = @import("scroll_x.zig");
+    _ = @import("tests_widget_a11y.zig");
+    _ = @import("tests_public_api.zig");
+    _ = @import("../host_contract.zig");
 }

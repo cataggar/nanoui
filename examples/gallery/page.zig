@@ -51,13 +51,21 @@ fn heading(c: *ui.Context, title: []const u8, subtitle: []const u8, actions: ?Ac
     {
         const head = ui.div(c).row().wFull().h(head_h).px(pad).gap(16).itemsCenter();
         defer head.end();
+        const room = c.title_bar_insets;
+        if (actions == null) _ = head.pr(pad + room.right);
         {
             const words = ui.div(c).column().grow().gap(5);
             defer words.end();
             ui.text(c, title, .{ .size = 22, .weight = .bold });
             ui.text(c, subtitle, .{ .size = 12, .mono = true, .color = th.muted, .truncate = .ellipsis });
         }
-        if (actions) |a| a.draw(a.ctx, c);
+        if (actions) |a| {
+            // Put the search field below the buttons without moving the heading.
+            const tools = ui.div(c).row().hFull().itemsCenter();
+            defer tools.end();
+            if (room.right > 0) _ = tools.pt(@max(room.top, c.title_bar_height));
+            a.draw(a.ctx, c);
+        }
     }
     ui.divider(c);
 }

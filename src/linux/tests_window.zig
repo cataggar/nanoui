@@ -16,10 +16,8 @@ const Page = struct {
 };
 
 /// An app with GTK up, or a skip where there is no GTK or no display.
-fn makeApp(gpa: std.mem.Allocator) !*App {
-    if (!gtk.load()) return error.SkipZigTest;
-    const ok = if (gtk.v4) gtk.v4api.gtk_init_check() else gtk.v3.gtk_init_check(null, null);
-    if (ok == 0) return error.SkipZigTest;
+pub fn makeApp(gpa: std.mem.Allocator) !*App {
+    if (!gtk.ready()) return error.SkipZigTest;
     const app = try gpa.create(App);
     app.* = .{
         .gpa = gpa,
@@ -30,6 +28,10 @@ fn makeApp(gpa: std.mem.Allocator) !*App {
         .cpu_only = true,
     };
     return app;
+}
+
+test {
+    _ = @import("tests_titlebar.zig");
 }
 
 test "decorations, skip_taskbar and opacity reach the GtkWindow" {
@@ -77,6 +79,14 @@ test "the view's theme choice draws that theme" {
     s.frame();
     try testing.expect(p.seen.?.dark);
 
+    w.setTheme(ui.Theme.light);
+    s.frame();
+    try testing.expect(!p.seen.?.dark);
+    try testing.expect(!w.nativeView().?.theme.?.dark);
+    w.setTheme(null);
+    s.frame();
+    try testing.expect(p.seen.?.dark and w.nativeView().?.theme == null);
+
     p.chosen = ui.Theme.light;
     s.frame();
     try testing.expect(!p.seen.?.dark);
@@ -86,7 +96,87 @@ test "the view's theme choice draws that theme" {
     try testing.expect(p.seen != null);
 }
 
-fn emit(obj: *anyopaque, signal: [*:0]const u8, args: anytype) void {
+test "GTK chrome follows a common fixed choice and restores the previous setting" {
+    const app = try makeApp(testing.allocator);
+    const settings = gtk.api.gtk_settings_get_default().?;
+    const pref = gtk.themePreference();
+    const preference = pref.name;
+    defer gtk.api.gtk_settings_reset_property(settings, preference);
+    defer app.destroy();
+    var gtk_default: c_int = 0;
+    gtk.api.g_object_get(settings, preference, &gtk_default, @as(?*anyopaque, null));
+    // A native embedder may already have set its own preference. The
+    // toolkit's temporary chrome must leave that value in place.
+    const original = pref.value(gtk_default != pref.dark);
+    gtk.api.g_object_set(settings, preference, original, @as(?*anyopaque, null));
+    const forced = pref.value(gtk_default == pref.dark);
+    const theme = if (forced == pref.dark) ui.Theme.dark_theme else ui.Theme.light;
+    const opposite = if (forced == pref.dark) ui.Theme.light else ui.Theme.dark_theme;
+
+    var page: Themed = .{ .chosen = theme };
+    const first = try app.newWindow(.{ .visible = false, .content = .{ .view = .init(&page, Themed.view) } });
+    const surface = first.surface.?;
+    surface.size = .{ .w = 200, .h = 120 };
+    surface.frame();
+    var prefer: c_int = -1;
+    gtk.api.g_object_get(settings, preference, &prefer, @as(?*anyopaque, null));
+    try testing.expectEqual(forced, prefer);
+
+    var other: Themed = .{ .chosen = theme };
+    const second = try app.newWindow(.{ .visible = false, .theme = opposite, .content = .{ .view = .init(&other, Themed.view) } });
+    gtk.api.g_object_get(settings, preference, &prefer, @as(?*anyopaque, null));
+    try testing.expectEqual(original, prefer);
+    second.close();
+    gtk.api.g_object_get(settings, preference, &prefer, @as(?*anyopaque, null));
+    try testing.expectEqual(forced, prefer);
+
+    const other_app = try makeApp(testing.allocator);
+    defer other_app.destroy();
+    const other_window = try other_app.newWindow(.{ .visible = false, .theme = opposite, .content = .{ .view = .init(&other, Themed.view) } });
+    gtk.api.g_object_get(settings, preference, &prefer, @as(?*anyopaque, null));
+    try testing.expectEqual(original, prefer);
+    other_window.close();
+    gtk.api.g_object_get(settings, preference, &prefer, @as(?*anyopaque, null));
+    try testing.expectEqual(forced, prefer);
+
+    page.chosen = null;
+    surface.frame();
+    gtk.api.g_object_get(settings, preference, &prefer, @as(?*anyopaque, null));
+    try testing.expectEqual(original, prefer);
+
+    page.chosen = theme;
+    surface.frame();
+    first.close();
+    gtk.api.g_object_get(settings, preference, &prefer, @as(?*anyopaque, null));
+    try testing.expectEqual(original, prefer);
+}
+
+test "GTK chrome keeps an already matching fixed choice across an embedder update" {
+    const app = try makeApp(testing.allocator);
+    const settings = gtk.api.gtk_settings_get_default().?;
+    const pref = gtk.themePreference();
+    const property = pref.name;
+    defer gtk.api.gtk_settings_reset_property(settings, property);
+    defer app.destroy();
+    const before = pref.light;
+    gtk.api.g_object_set(settings, property, before, @as(?*anyopaque, null));
+    var page: Themed = .{};
+    const window = try app.newWindow(.{
+        .visible = false,
+        .theme = ui.Theme.light,
+        .content = .{ .view = .init(&page, Themed.view) },
+    });
+    const next = pref.dark;
+    gtk.api.g_object_set(settings, property, next, @as(?*anyopaque, null));
+    var actual: c_int = 0;
+    gtk.api.g_object_get(settings, property, &actual, @as(?*anyopaque, null));
+    try testing.expectEqual(before, actual);
+    window.close();
+    gtk.api.g_object_get(settings, property, &actual, @as(?*anyopaque, null));
+    try testing.expectEqual(next, actual);
+}
+
+pub fn emit(obj: *anyopaque, signal: [*:0]const u8, args: anytype) void {
     const emit_signal: *const fn (*anyopaque, [*:0]const u8, ...) callconv(.c) void =
         @ptrCast(@alignCast(std.c.dlsym(null, "g_signal_emit_by_name").?));
     @call(.auto, emit_signal, .{ obj, signal } ++ args);
@@ -405,4 +495,103 @@ test "should_terminate keeps app running until allowed" {
     try testing.expect(app.stopping);
     app.quit();
     try testing.expectEqual(@as(u32, 2), g.asked);
+}
+
+const Settings = struct {
+    opened: u32 = 0,
+    clicked: u32 = 0,
+    fn open(ctx: ?*anyopaque) void {
+        const s: *Settings = @ptrCast(@alignCast(ctx.?));
+        s.opened += 1;
+    }
+    fn click(s: *Settings, _: *@import("../menu_accel.zig").Item) void {
+        s.clicked += 1;
+    }
+};
+
+test "a .settings item's keys call on_settings, or its own click" {
+    const app = try makeApp(testing.allocator);
+    defer app.destroy();
+    var s: Settings = .{};
+    try app.setMenu(&.{.{ .label = "Tools", .submenu = &.{
+        .{ .role = .settings, .accelerator = "CmdOrCtrl+," },
+        .{ .role = .settings, .accelerator = "CmdOrCtrl+Shift+,", .click = .of(&s, Settings.click) },
+    } }});
+    const keys: ui.Shortcut = .{ .key = ',', .ctrl = true };
+    // With nothing to call, the keys go on to the view.
+    try testing.expect(!app.accelerator(keys));
+    app.options.ctx = &s;
+    app.options.on_settings = Settings.open;
+    try testing.expect(app.accelerator(keys));
+    try testing.expect(app.accelerator(.{ .key = ',', .ctrl = true, .shift = true }));
+    try testing.expectEqual(@as(u32, 1), s.opened);
+    try testing.expectEqual(@as(u32, 1), s.clicked);
+}
+
+test "file choosers are modal for their owner and cancel when it closes" {
+    // A native chooser opens a window of its own. Only run under Xvfb.
+    if (std.c.getenv("NANOUI_TEST_NATIVE_FILE_CHOOSER") == null) return error.SkipZigTest;
+    const dialog = @import("dialog.zig");
+    const app = try makeApp(testing.allocator);
+    defer app.destroy();
+    var page: Page = .{};
+    const other = try app.newWindow(.{ .title = "Other", .visible = false, .content = .{ .view = .init(&page, Page.view) } });
+    const Probe = struct {
+        owner: *Window,
+        close_source: ?c_uint = null,
+        deadline_source: ?c_uint = null,
+        modal_to_owner: bool = false,
+        refused_second: bool = false,
+
+        fn start(probe: *@This()) void {
+            probe.close_source = gtk.api.g_timeout_add(50, close, probe);
+            probe.deadline_source = gtk.api.g_timeout_add(5000, deadline, null);
+        }
+
+        fn stop(probe: *@This()) void {
+            if (probe.close_source) |id| _ = gtk.api.g_source_remove(id);
+            if (probe.deadline_source) |id| _ = gtk.api.g_source_remove(id);
+        }
+
+        fn deadline(_: ?*anyopaque) callconv(.c) c_int {
+            @panic("file chooser did not settle after its owner closed");
+        }
+
+        fn close(ctx: ?*anyopaque) callconv(.c) c_int {
+            const probe: *@This() = @ptrCast(@alignCast(ctx));
+            probe.close_source = null;
+            if (probe.owner.file_chooser) |wait| {
+                const native = wait.chooser;
+                probe.modal_to_owner = gtk.api.gtk_native_dialog_get_modal(native) != 0 and
+                    gtk.api.gtk_native_dialog_get_transient_for(native) == probe.owner.gtkwindow;
+                _ = dialog.saveForWindow(testing.allocator, probe.owner, .{}) catch |err| {
+                    probe.refused_second = err == error.ChooserBusy;
+                };
+            }
+            probe.owner.close();
+            return 0;
+        }
+    };
+
+    {
+        const opener = try app.newWindow(.{ .title = "Open owner", .visible = false, .content = .{ .view = .init(&page, Page.view) } });
+        var opening: Probe = .{ .owner = opener };
+        opening.start();
+        defer opening.stop();
+        try testing.expectEqual(null, try dialog.openForWindow(testing.allocator, opener, .{}));
+        try testing.expect(opening.modal_to_owner and opening.refused_second);
+    }
+    {
+        const saver = try app.newWindow(.{ .title = "Save owner", .visible = false, .content = .{ .view = .init(&page, Page.view) } });
+        var saving: Probe = .{ .owner = saver };
+        saving.start();
+        defer saving.stop();
+        try testing.expectEqual(null, try dialog.saveForWindow(testing.allocator, saver, .{}));
+        try testing.expect(saving.modal_to_owner and saving.refused_second);
+    }
+    try testing.expect(!other.closed);
+}
+
+test {
+    _ = @import("window_timer.zig");
 }

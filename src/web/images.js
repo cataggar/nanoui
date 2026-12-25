@@ -404,6 +404,11 @@ export function createImageLoader({
     setBaseUrl(url) {
       resolvedBase = url ? String(url) : undefined;
     },
+    // The renderer that held these handles is gone, and its handles with it.
+    // A new device in the same renderer keeps its table, so nothing to do.
+    rendererChanged() {
+      ownedHandles.clear();
+    },
     dispose() {
       if (disposed) return;
       disposed = true;

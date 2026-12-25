@@ -1,4 +1,4 @@
-//! Slug-style analytic GPU quadratic Bezier vector text (`Kind.vector_text = 13`):
+//! Slug-style analytic GPU quadratic Bezier vector text (`Kind.vector_text = 14`):
 //! shared cross-renderer parity scene (`360 x 300`), auto-promotion & opt-out,
 //! multi-scale coverage (`0.5x..16x`), backface culling & mirror, rounded clip &
 //! horizontal fade, `PixelCanvas` incremental damage + reset invalidation, and
@@ -12,7 +12,7 @@ const raster = @import("raster.zig");
 const slug_store = @import("slug_store.zig");
 const portable = @import("text.zig").portable or @import("../backend.zig").is_embed;
 
-/// Shared `360 x 300` scene exercising `Kind.vector_text = 13` across explicit
+/// Shared `360 x 300` scene exercising `Kind.vector_text = 14` across explicit
 /// regular/bold/italic vector text, rotation, minification & magnification,
 /// 2x2 affine shear, 3D perspective `turn` (front, mirrored back, hidden culled),
 /// and rounded-clipped + horizontally faded single-line vector text.
@@ -390,7 +390,7 @@ test "slug: backface culling, mirror, rounded clip, fade, and PixelCanvas damage
             tf.frame();
             canvas.draw(gpa, .{
                 .instances = tf.instances.items,
-                .text = &tf.text,
+                .text = tf.text,
                 .clear = tf.theme.background,
                 .size = tf.size,
                 .scale = tf.scale,

@@ -356,6 +356,67 @@ test "native termination veto runs before stopping or termination callbacks" {
     try testing.expectEqual(@as(usize, 1), gate.terminated);
 }
 
+test "stock dialog buttons keep natural widths in a narrow native row" {
+    const Actions = struct {
+        cancel: ?ui.Rect = null,
+        remove: ?ui.Rect = null,
+
+        fn view(a: *@This(), c: *ui.Context) void {
+            const row = ui.div(c).row().wFull().justifyEnd().gap(8).p(8);
+            defer row.end();
+            a.cancel = ui.button(c, "Cancel", .{}).rect;
+            a.remove = ui.button(c, "Remove", .{ .variant = .primary }).rect;
+        }
+    };
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    const app = try makeApp(testing.allocator);
+    defer freeApp(app);
+
+    var narrow_width: ?f32 = null;
+    var narrow_buttons: Actions = .{};
+    for ([_]f32{ 210, 360 }) |width| {
+        var native: Actions = .{};
+        const window = try app.newWindow(.{
+            .title = "Confirmation",
+            .width = width,
+            .height = 180,
+            .visible = false,
+            .content = .{ .view = .init(&native, Actions.view) },
+        });
+        defer window.close();
+        const surface = window.surface.?;
+        surface.frame();
+        surface.frame();
+
+        var offscreen: Actions = .{};
+        var t: ui.Tester = undefined;
+        try t.init(testing.allocator, .init(&offscreen, Actions.view), .{
+            .width = surface.size.w,
+            .height = surface.size.h,
+            .scale = surface.scale,
+        });
+        defer t.deinit();
+        t.frame();
+        try testing.expectApproxEqAbs(native.cancel.?.h, native.remove.?.h, 0.01);
+        try testing.expect(native.remove.?.w < surface.size.w / 2);
+        try testing.expect(native.cancel.?.w < surface.size.w / 2);
+        try testing.expectApproxEqAbs(native.cancel.?.h, offscreen.cancel.?.h, 0.01);
+        try testing.expectApproxEqAbs(native.remove.?.h, offscreen.remove.?.h, 0.01);
+        try testing.expectApproxEqAbs(native.cancel.?.w, offscreen.cancel.?.w, 0.01);
+        try testing.expectApproxEqAbs(native.remove.?.w, offscreen.remove.?.w, 0.01);
+
+        if (narrow_width) |narrow| {
+            try testing.expect(surface.size.w > narrow);
+            try testing.expectApproxEqAbs(narrow_buttons.cancel.?.w, native.cancel.?.w, 0.01);
+            try testing.expectApproxEqAbs(narrow_buttons.remove.?.w, native.remove.?.w, 0.01);
+        } else {
+            narrow_width = surface.size.w;
+            narrow_buttons = native;
+        }
+    }
+}
+
 test "Dock reopen policy restores minimized windows and ignores spurious visible flag" {
     const app_mod = @import("app.zig");
     try testing.expectEqual(app_mod.ReopenAction.keep_visible, app_mod.decideReopen(true, false, false));
@@ -404,4 +465,108 @@ test "Dock reopen policy restores minimized windows and ignores spurious visible
     app.options.on_reopen = null;
     const ret_default = objc.msg(objc.BOOL, app.delegate, "applicationShouldHandleReopen:hasVisibleWindows:", .{ app.nsapp, objc.YES });
     try testing.expectEqual(objc.YES, ret_default);
+}
+
+test "page keys reach the view on key-down while text has focus" {
+    const Page = struct {
+        text: ui.TextBuffer = .{},
+        actions: usize = 0,
+        repeats: usize = 0,
+
+        fn view(p: *@This(), c: *ui.Context) void {
+            if (c.shortcut(.{ .key = ui.Shortcut.page_up }) or
+                c.shortcut(.{ .key = ui.Shortcut.page_down }))
+            {
+                p.actions += 1;
+                if (c.input.repeat) p.repeats += 1;
+            }
+            _ = ui.textArea(c, &p.text, .{});
+        }
+    };
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    const app = try makeApp(testing.allocator);
+    defer freeApp(app);
+    var page: Page = .{};
+    defer page.text.deinit();
+    page.text.focus();
+    const w = try app.newWindow(.{ .title = "page keys", .width = 320, .height = 200, .visible = false, .content = .{ .view = .init(&page, Page.view) } });
+    const surface = w.surface.?;
+    surface.frame();
+    try testing.expect(surface.ctx.focused_text != null);
+
+    const codes = [_]u16{ 116, 121 };
+    const chars = [_][]const u8{ "\u{F72C}", "\u{F72D}" };
+    for (codes, chars, 0..) |code, text, i| {
+        objc.msg(void, surface.nsview, "keyDown:", .{keyEvent(code, 0, text, text)});
+        try testing.expectEqual(i * 2 + 1, page.actions);
+        objc.msg(void, surface.nsview, "keyDown:", .{keyEventOf(10, code, 0, text, text, objc.YES)});
+        try testing.expectEqual(i * 2 + 2, page.actions);
+        try testing.expectEqual(i + 1, page.repeats);
+        objc.msg(void, surface.nsview, "keyUp:", .{keyEventOf(11, code, 0, text, text, objc.NO)});
+        try testing.expectEqual(i * 2 + 2, page.actions);
+    }
+}
+
+test "the macOS accessibility tree includes nested AppKit controls" {
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    const app = try makeApp(testing.allocator);
+    defer freeApp(app);
+    var state: Keys = .{};
+    const w = try app.newWindow(.{ .title = "Mixed view", .width = 320, .height = 200, .visible = false, .content = .{ .view = .init(&state, Keys.view) } });
+    const view = w.surface.?.nsview;
+    const field = objc.msg(objc.Object, objc.class("NSTextField"), "textFieldWithString:", .{objc.nsString("Native text")});
+    const nested = objc.msg(objc.Object, objc.alloc("NSView"), "initWithFrame:", .{objc.CGRect{ .size = .{ .width = 200, .height = 44 } }});
+    defer objc.release(nested);
+    objc.msg(void, nested, "addSubview:", .{field});
+    objc.msg(void, view, "addSubview:", .{nested});
+
+    const children = objc.msg(objc.Object, view, "accessibilityChildren", .{});
+    try testing.expectEqual(@as(objc.NSUInteger, 2), objc.msg(objc.NSUInteger, children, "count", .{}));
+    const rendered = objc.msg(objc.Object, children, "firstObject", .{});
+    try testing.expectEqualStrings("keys", objc.fromNSString(objc.msg(?objc.Object, rendered, "accessibilityLabel", .{})));
+    const native = objc.msg(objc.Object, children, "lastObject", .{});
+    try testing.expectEqualStrings("AXTextField", objc.fromNSString(objc.msg(?objc.Object, native, "accessibilityRole", .{})));
+    try testing.expectEqualStrings("Native text", objc.fromNSString(objc.msg(?objc.Object, native, "accessibilityValue", .{})));
+
+    objc.msg(void, nested, "removeFromSuperview", .{});
+    const removed = objc.msg(objc.Object, view, "accessibilityChildren", .{});
+    try testing.expectEqual(@as(objc.NSUInteger, 1), objc.msg(objc.NSUInteger, removed, "count", .{}));
+}
+
+test "window timers cancel, survive hiding and never fire after owner close" {
+    const Probe = struct {
+        done: std.atomic.Value(bool) = .init(false),
+        calls: usize = 0,
+        running: ?@import("apple_window_timer.zig").Timer = null,
+
+        fn run(ctx: ?*anyopaque) callconv(.c) void {
+            const p: *@This() = @ptrCast(@alignCast(ctx.?));
+            p.calls += 1;
+            if (p.running) |timer| std.debug.assert(!timer.cancel());
+            p.done.store(true, .release);
+            @import("platform.zig").wakeMain();
+        }
+    };
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    const app = try makeApp(testing.allocator);
+    defer freeApp(app);
+    var state: Keys = .{};
+    var probe: Probe = .{};
+    const keep = try app.newWindow(.{ .title = "Keep timer", .visible = false, .content = .{ .view = .init(&state, Keys.view) } });
+    const close = try app.newWindow(.{ .title = "Cancel timers", .visible = false, .content = .{ .view = .init(&state, Keys.view) } });
+
+    const cancelled = try keep.after(0, &probe, Probe.run);
+    try testing.expect(cancelled.cancel());
+    try testing.expect(!cancelled.cancel());
+    const owned = try close.after(0, &probe, Probe.run);
+    close.close();
+    try testing.expect(!owned.cancel());
+    probe.running = try keep.after(0, &probe, Probe.run);
+    keep.hide();
+    @import("platform.zig").runUntil(2, &probe.done);
+    try testing.expect(probe.done.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), probe.calls);
 }

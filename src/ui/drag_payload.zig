@@ -33,6 +33,9 @@ pub const State = struct {
     released_frame: ?u64 = null,
     /// A drop target took it (each drag lands once, whatever rebuilds).
     taken: bool = false,
+    /// Pressed on a handle (`Options.handle`): a finger moving from it
+    /// drags rather than scrolls.
+    handle: bool = false,
 };
 
 /// What a source box did this frame.
@@ -57,11 +60,26 @@ pub const Active = struct {
 
 /// Makes box `index` (just opened) a drag source carrying `payload`.
 pub fn dragSource(c: *Context, index: u32, payload: u64) Source {
-    const it = c.interact(index, .{});
+    return dragSourceWith(c, index, payload, .{});
+}
+
+pub const Options = struct {
+    /// Tab focuses the source. Return and Space activate it without dragging.
+    focusable: bool = false,
+    /// A handle for dragging (a list row's grip): on a touch screen a
+    /// finger moving from it drags it, where it would otherwise scroll the
+    /// box holding it. Leave off for sources that fill a scrolling list
+    /// (whole cards, rows), so a finger still scrolls over them.
+    handle: bool = false,
+};
+
+/// A drag source with optional keyboard focus and activation.
+pub fn dragSourceWith(c: *Context, index: u32, payload: u64, opts: Options) Source {
+    var it = c.interact(index, .{ .focusable = opts.focusable });
     const st = &c.payload_drag;
     expire(c);
     if (it.pressed and c.input.pressed and st.source != it.id) {
-        st.* = .{ .source = it.id, .payload = payload, .press_at = c.input.mouse };
+        st.* = .{ .source = it.id, .payload = payload, .press_at = c.input.mouse, .handle = opts.handle };
     }
     if (st.source == it.id and st.released_frame == null) {
         if (c.input.down) {
@@ -73,8 +91,13 @@ pub fn dragSource(c: *Context, index: u32, payload: u64) Source {
             st.payload = payload;
         }
     }
+    const dragged = st.source == it.id and st.dragging;
     settle(c);
     const mine = st.source == it.id;
+    if (dragged) {
+        it.clicked = false;
+        it.double_clicked = false;
+    }
     if (mine and st.dragging and st.released_frame == null) c.cursor = .closed_hand;
     return .{
         .dragging = mine and st.dragging and st.released_frame == null,
@@ -112,7 +135,20 @@ pub fn dropTarget(c: *Context, rect: types.Rect) ?u64 {
 
 /// Gives up the drag under way: nothing lands.
 pub fn cancel(c: *Context) void {
-    c.payload_drag = .{};
+    // A release after cancelling a drag is no longer a press on the source.
+    const st = &c.payload_drag;
+    if (st.dragging and c.active == st.source) c.active = 0;
+    st.* = .{};
+}
+
+/// A touch grip owns the press before the drag crosses its threshold.
+pub fn touchGripActive(c: *const Context) bool {
+    return c.payload_drag.source != 0 and c.payload_drag.handle;
+}
+
+/// A system gesture or pinch interrupts a touch-owned grip.
+pub fn cancelTouchGrip(c: *Context) void {
+    if (touchGripActive(c)) cancel(c);
 }
 
 /// The pointer came up: a drag ends this frame, a press that never
@@ -122,7 +158,7 @@ fn settle(c: *Context) void {
     if (st.source == 0 or st.released_frame != null) return;
     if (st.dragging and c.input.key == .escape) {
         c.input.key = null;
-        st.* = .{};
+        cancel(c);
         c.changed = true;
         return;
     }

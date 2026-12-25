@@ -6,6 +6,7 @@
 //! screen, the window becoming key), and each time they are put back.
 const objc = @import("objc.zig");
 const types = @import("ui/types.zig");
+const Window = @import("window.zig").Window;
 
 extern "c" const NSViewFrameDidChangeNotification: objc.Object;
 
@@ -29,6 +30,13 @@ pub const Lights = struct {
     placing: bool = false,
     /// One final placement after AppKit finishes the current layout stack.
     pending: bool = false,
+
+    pub fn hide(window: objc.Object) void {
+        for (close_button..zoom_button + 1) |i| {
+            const b = button(window, i) orelse continue;
+            objc.msg(void, b, "setHidden:", .{objc.YES});
+        }
+    }
 
     pub fn init(window: objc.Object, x: f64, y: f64) Lights {
         var spacing: f64 = 20;
@@ -124,6 +132,30 @@ pub const Lights = struct {
     pub fn stopObserving(observer: objc.Object) void {
         const center = objc.msg(objc.Object, objc.class("NSNotificationCenter"), "defaultCenter", .{});
         objc.msg(void, center, "removeObserver:", .{observer});
+    }
+
+    /// The title bar's views moved, or are about to be left where AppKit put them.
+    pub fn moved(self_obj: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) void {
+        const w = objc.getZig(Window, self_obj) orelse return;
+        const l = if (w.lights) |*l| l else return;
+        if (l.placing or l.pending) return;
+        l.pending = true;
+        l.place(w.nswindow);
+        // Frame notifications can arrive halfway through AppKit's layout; its
+        // remaining writes can undo the synchronous placement of the last button.
+        // Retain the delegate, not Window: teardown clears its Zig pointer.
+        _ = objc.retain(self_obj);
+        objc.dispatchMain(self_obj, finishLightsLayout);
+    }
+
+    fn finishLightsLayout(ctx: ?*anyopaque) callconv(.c) void {
+        const delegate: objc.Object = @ptrCast(ctx orelse return);
+        defer objc.release(delegate);
+        const w = objc.getZig(Window, delegate) orelse return;
+        if (w.lights) |*l| {
+            l.pending = false;
+            l.place(w.nswindow);
+        }
     }
 
     /// Puts the buttons in place. Full screen keeps its title bar in a

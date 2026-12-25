@@ -1,17 +1,26 @@
-//! The Windows page of the gallery: options only Windows can show on a
-//! second window (decorations, skip_taskbar, and live opacity).
+//! The gallery's window options. Each desktop window has independent
+//! controls for its system material and the cover drawn over it.
+const builtin = @import("builtin");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const phone = @import("phone.zig");
+const windows = builtin.os.tag == .windows;
+const desktop = windows or builtin.os.tag == .macos or (builtin.os.tag == .linux and !builtin.abi.isAndroid());
 
 pub const Demo = struct {
     /// The window the Windows page made, if it is open: one at a time, and
-    /// the opacity slider writes to it.
+    /// every control on that card writes to it.
     demo_window: ?*nanoui.Window = null,
-    /// The demo window's options, as the page's controls set them. A slider
-    /// is `f32` and a window's opacity is `f64`, so this is the slider's
-    /// type and the window reads it converted.
-    demo_opacity: f32 = 0.85,
+
+    // ---- The second window, and only it ----------------------------------
+    demo_backdrop: nanoui.Backdrop = .none,
+    demo_cover: f32 = 0,
+
+    // ---- The gallery's own window, and only it ---------------------------
+    /// Its material, and how much of the theme's background covers it.
+    host_backdrop: nanoui.Backdrop = if (windows) .auto else .none,
+    host_cover: f32 = 0,
+
     demo_borderless: bool = true,
     demo_skip_taskbar: bool = true,
 
@@ -24,44 +33,93 @@ pub const Demo = struct {
         ui.scroll(c, .{ .grow = 1, .width = .fill, .height = .fill, .padding = .all(if (phone.compact(c)) 24 else 28), .gap = 20 });
         defer ui.end(c);
         d.pageCard(c, app, host_window);
-        d.opacityCard(c);
-        notesCard(c);
+        if (comptime desktop) d.backdropCard(c, host_window);
+        if (comptime windows) notesCard(c);
     }
 
-    /// The window options only Windows can show: a borderless window, one that
-    /// stays out of the taskbar, and one whose opacity a slider changes.
-    ///
-    /// The point of the page is that a person can see the result. Nothing about
-    /// `decorations`, `skip_taskbar` or `opacity` is visible from the main
-    /// window, so the page makes a second one and changes it live.
+    /// The second window: what it is made of, and its own material and cover. Everything in this card acts on that window and nothing else.
     fn pageCard(d: *Demo, c: *ui.Context, app: ?*nanoui.App, host_window: ?*nanoui.Window) void {
         const th = c.theme;
         @import("page.zig").demoTitle(c, "Windows");
         ui.text(c, "A second window, made with the options below.", .{ .color = th.muted });
         ui.card(c, .{ .width = .fill, .gap = 12 });
         defer ui.end(c);
-        ui.text(c, "Window", .{ .weight = .semibold });
-        ui.textf(c, .{ .size = 12, .color = th.muted }, "decorations = {s}   skip_taskbar = {s}   opacity = {d:.2}", .{
+        ui.text(c, "The second window", .{ .weight = .semibold });
+        ui.textf(c, .{ .size = 12, .color = th.muted }, "decorations = {s}   skip_taskbar = {s}", .{
             if (d.demo_borderless) "false (borderless)" else "true",
             if (d.demo_skip_taskbar) "true" else "false",
-            d.demo_opacity,
         });
         if (ui.button(c, if (d.demo_window == null) "Open" else "Close", .{ .variant = .primary }).clicked) d.toggle(c, app, host_window);
         if (d.demo_window != null) {
             if (ui.checkbox(c, "Borderless", &d.demo_borderless)) d.reopen(c, app, host_window);
             if (ui.checkbox(c, "Out of the taskbar", &d.demo_skip_taskbar)) d.reopen(c, app, host_window);
         }
+        if (comptime desktop) materialControls(c, d.demo_window, &d.demo_backdrop, &d.demo_cover);
     }
 
-    /// The opacity slider is its own card, so it can come and go with the
-    /// demo window without closing the one above it.
-    fn opacityCard(d: *Demo, c: *ui.Context) void {
-        if (d.demo_window == null) return;
-        ui.card(c, .{ .width = .fill, .gap = 10 });
+    fn backdropCard(d: *Demo, c: *ui.Context, host_window: ?*nanoui.Window) void {
+        ui.card(c, .{ .width = .fill, .gap = 12 });
         defer ui.end(c);
-        ui.text(c, "Opacity", .{ .weight = .semibold });
-        if (ui.slider(c, &d.demo_opacity, .{ .min = 0.2, .max = 1, .width = .{ .px = 200 } })) d.applyOpacity();
-        ui.textf(c, .{ .mono = true, .size = 12 }, "{d:.0}%", .{d.demo_opacity * 100});
+        ui.text(c, "This window", .{ .weight = .semibold });
+        materialControls(c, host_window, &d.host_backdrop, &d.host_cover);
+    }
+
+    const Choice = struct { b: nanoui.Backdrop, label: []const u8 };
+    const common = [_]Choice{
+        .{ .b = .none, .label = "None" },
+        .{ .b = .auto, .label = "Auto" },
+        .{ .b = .blur, .label = "Blur" },
+    };
+    const native = switch (builtin.os.tag) {
+        .windows => [_]Choice{
+            .{ .b = .mica, .label = "Mica" },
+            .{ .b = .acrylic, .label = "Acrylic" },
+            .{ .b = .mica_alt, .label = "Tabbed" },
+        },
+        .macos => [_]Choice{
+            .{ .b = .vibrancy, .label = "Vibrancy" },
+            .{ .b = .liquid_glass, .label = "Liquid Glass" },
+        },
+        else => [_]Choice{.{ .b = .background_effect, .label = "Background Effect" }},
+    };
+
+    fn materialControls(c: *ui.Context, window: ?*nanoui.Window, backdrop: *nanoui.Backdrop, cover: *f32) void {
+        const th = c.theme;
+        var changed = false;
+        for ([_][]const Choice{ &common, &native }) |choices| {
+            const r = ui.div(c).row().gap(8).itemsCenter();
+            defer r.end();
+            for (choices) |ch| {
+                if (ui.button(c, ch.label, .{
+                    .variant = if (backdrop.* == ch.b) .primary else .secondary,
+                    .disabled = if (window) |w| !w.supportsBackdrop(ch.b) else false,
+                }).clicked) {
+                    backdrop.* = ch.b;
+                    changed = true;
+                }
+            }
+        }
+        {
+            const r = ui.div(c).row().wFull().gap(12).itemsCenter();
+            defer r.end();
+            ui.text(c, "Cover", .{ .size = 12, .color = th.muted });
+            if (ui.slider(c, cover, .{ .min = 0, .max = 1, .width = .{ .px = 150 } })) changed = true;
+            ui.textf(c, .{ .size = 12, .mono = true, .color = th.muted }, "{d:.0}%", .{cover.* * 100});
+        }
+        if (window) |w| {
+            if (changed) w.setBackdrop(backdrop.*, .{ .opacity = cover.* });
+            if (w.supportsBackdrop(.auto)) {
+                ui.textf(c, .{ .size = 12, .mono = true }, "Effective material  .{t}", .{w.effectiveBackdrop()});
+            } else {
+                const reason = switch (builtin.os.tag) {
+                    .linux => "Requires GTK 4.24+ on Wayland with ext-background-effect-v1.",
+                    .macos => "Native windows require macOS 14 or later.",
+                    else => "Requires Windows 11 and a composition window.",
+                };
+                ui.text(c, reason, .{ .size = 12, .color = th.muted, .wrap = true });
+            }
+        }
+        ui.text(c, "Cover blends the theme background over the material. Text and controls keep their opacity.", .{ .size = 11, .color = th.muted, .wrap = true });
     }
 
     /// What the three options become on Windows: the page says it, so the demo
@@ -73,11 +131,25 @@ pub const Demo = struct {
         ui.text(c, "What each one asks Windows for", .{ .weight = .semibold });
         for ([_][]const u8{
             "decorations = false  ->  WS_POPUP: no title bar, no frame, no drag-to-resize",
+            "title_bar = .hidden  ->  a WS_POPUP with WS_THICKFRAME: no caption, still resizes",
+            "                      (with a material; without one it keeps its frame)",
             "skip_taskbar = true  ->  WS_EX_TOOLWINDOW: out of the taskbar and Alt-Tab",
-            "opacity < 1          ->  WS_EX_LAYERED + SetLayeredWindowAttributes",
+            "a material           ->  WS_EX_NOREDIRECTIONBITMAP + a composition swap chain",
+            "opacity < 1, no mat. ->  WS_EX_LAYERED + SetLayeredWindowAttributes",
         }) |line| ui.text(c, line, .{ .size = 12, .mono = true, .color = th.muted });
-        ui.text(c, "While the window is translucent it is drawn by the canvas and presented with GDI: " ++
-            "SetLayeredWindowAttributes does nothing on a DXGI flip-model swap chain. At 100% the GPU comes back.", .{ .size = 12, .color = th.muted, .wrap = true });
+        ui.text(c, "Both windows on this page present through DirectComposition, because both can show a " ++
+            "material: the second one is made ready for it and this one starts with it. A composition window " ++
+            "has no redirection surface, so GDI cannot draw into it and the GPU never stands down.", .{ .size = 12, .color = th.muted, .wrap = true });
+        // What `supported` can answer is the build, not the session: it is
+        // false on anything older than Windows 11, where no material exists at
+        // all. A modern build where DirectComposition itself cannot be made —
+        // some RDP sessions, some VMs — is not something this can see, so the
+        // line is scoped to what it knows rather than promising more.
+        if (comptime windows) if (!nanoui.windows_backdrop.supported(.mica))
+            ui.text(c, "This build of Windows has no system materials, so neither window will show one.", .{ .size = 11, .color = th.muted, .wrap = true });
+        ui.text(c, "That is why `opacity` cannot reach either of them while a material is on: the system draws " ++
+            "the material, and this window has no alpha of its own to give. Cover is the control that washes " ++
+            "the material back, and it is the only continuous control over such a window.", .{ .size = 12, .color = th.muted, .wrap = true });
     }
 
     /// Makes the demo window with the current options, or remakes it: some
@@ -105,15 +177,39 @@ pub const Demo = struct {
             .y = at[1],
             .decorations = !d.demo_borderless,
             .skip_taskbar = d.demo_skip_taskbar,
-            .opacity = d.demo_opacity,
             .title_bar = .hidden,
             // Above other windows so it stays visible while the gallery has
             // the keyboard: changing a slider must not hide what changes.
             .always_on_top = true,
+            // Made from this card's own values: the second window's material
+            // and cover, kept apart from the gallery's.
+            //
+            // `composition_ready` because the card switches materials while the
+            // window is open, and a window's presentation cannot change after
+            // creation: made `.none` it would exist without a composition
+            // visual and its material buttons would do nothing.
+            .composition_ready = true,
+            .backdrop = d.demo_backdrop,
+            .backdrop_tint = .{ .opacity = d.demo_cover },
+            // Closed by the window's own close button, the demo is gone just as
+            // surely as when the toggle closes it — and `demo_window` would go
+            // on naming freed memory, which the backdrop controls below then
+            // write through. The callback clears it, comparing first: a close
+            // can be deferred, and by the time it runs the toggle may have
+            // opened a replacement that must not be forgotten.
+            .on_close = .{ .ctx = d, .func = Demo.closed },
             .content = .{ .view = .init(d, Demo.demoView) },
         };
         d.demo_window = app.newWindow(opts) catch null;
         c.changed = true;
+    }
+
+    /// The demo window closed itself: forget it, unless it is not the one we
+    /// are holding. A deferred close can land after a replacement was opened,
+    /// and clearing then would leave the new one untracked.
+    pub fn closed(ctx: *anyopaque, w: *nanoui.Window) void {
+        const d: *Demo = @ptrCast(@alignCast(ctx));
+        if (d.demo_window == w) d.demo_window = null;
     }
 
     /// Where the demo window goes: to the right of the gallery when there is
@@ -139,14 +235,6 @@ pub const Demo = struct {
         d.open(c, app, host_window);
     }
 
-    fn applyOpacity(d: *Demo) void {
-        if (d.demo_window) |w| {
-            w.setOpacity(d.demo_opacity);
-            // The demo window shows the number, so it is built again too.
-            if (w.surface) |s| s.requestFrame();
-        }
-    }
-
     /// The demo window's own content: it says what it is.
     ///
     /// A borderless window cannot be moved by its title bar, so the header is
@@ -167,6 +255,5 @@ pub const Demo = struct {
         ui.text(c, "This window", .{ .size = 18, .weight = .bold });
         ui.text(c, if (d.demo_borderless) "borderless: no title bar, no frame." else "decorated: drag the title bar.", .{});
         ui.text(c, if (d.demo_skip_taskbar) "Out of the taskbar and Alt-Tab." else "In the taskbar and Alt-Tab.", .{});
-        ui.textf(c, .{ .color = c.theme.muted }, "opacity {d:.0}%", .{d.demo_opacity * 100});
     }
 };

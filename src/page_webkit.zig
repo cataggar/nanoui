@@ -12,13 +12,17 @@ const app_mod = if (ios) @import("ios/app.zig") else @import("app.zig");
 const window_mod = if (ios) @import("ios/window.zig") else @import("window.zig");
 const ipc = @import("ipc.zig").ipc(window_mod.Window, app_mod.App);
 const nav = @import("page_webkit_nav.zig");
+const nav_download = @import("page_webkit_download.zig");
 const nav_drop = @import("page_webkit_drop.zig");
+const file_drag = @import("page_webkit_file_drag.zig");
+const FileDrag = @import("window_types.zig").PageFileDrag;
 const page = @import("page.zig");
 const page_drop = @import("page_drop.zig");
 const page_request = @import("page_request.zig");
 
 const Window = window_mod.Window;
 const bridge_js = page.bridge_js;
+const app_resigned = "NSApplicationDidResignActiveNotification";
 
 extern "c" fn dlopen(path: [*:0]const u8, mode: c_int) ?*anyopaque;
 
@@ -28,10 +32,18 @@ pub const Page = struct {
     handler: objc.Object,
     nav_delegate: objc.Object,
     last_mouse_down: ?objc.Object = null,
+    file_drag_gesture: ?FileDrag.Gesture = null,
+    file_drag_releases: u32 = 0,
+    file_drag_monitor: ?objc.Object = null,
+    file_drag_slot: file_drag.Slot = .{},
     scope: page_request.ActiveScope = .{},
     scope_nav: ?objc.Object = null,
+    nav_busy: usize = 0,
+    provisional_nav: bool = false,
     drop_session: page_drop.Session = .{},
     drop_busy: usize = 0,
+    downloads: nav_download.Tracker = .{},
+    download_busy: usize = 0,
     last_drop_webview: bool = true,
 
     pub fn clearScope(self: *Page) void {
@@ -40,15 +52,37 @@ pub const Page = struct {
         self.scope.clear(self.queue.gpa);
     }
 
+    fn maybeFree(self: *Page) void {
+        if (self.queue.dead and !self.queue.flush_scheduled and !self.queue.dispatching and self.drop_busy == 0 and self.download_busy == 0 and self.nav_busy == 0) {
+            self.queue.gpa.destroy(self);
+        }
+    }
+
+    pub fn enterNav(self: *Page) void {
+        self.nav_busy += 1;
+    }
+
+    pub fn leaveNav(self: *Page) void {
+        self.nav_busy -= 1;
+        self.maybeFree();
+    }
+
     pub fn enterDrop(self: *Page) void {
         self.drop_busy += 1;
     }
 
     pub fn leaveDrop(self: *Page) void {
         self.drop_busy -= 1;
-        if (self.drop_busy == 0 and self.queue.dead and !self.queue.flush_scheduled and !self.queue.dispatching) {
-            self.queue.gpa.destroy(self);
-        }
+        self.maybeFree();
+    }
+
+    pub fn enterDownload(self: *Page) void {
+        self.download_busy += 1;
+    }
+
+    pub fn leaveDownload(self: *Page) void {
+        self.download_busy -= 1;
+        self.maybeFree();
     }
 
     pub fn create(window: *Window, options: window_mod.PageOptions) !*Page {
@@ -75,13 +109,16 @@ pub const Page = struct {
                 .{ .name = "webView:stopURLSchemeTask:", .imp = &stopURLSchemeTask, .types = "v@:@@" },
             },
         });
-        const mac_methods = [_]objc.Method{
+        // Keep the AppKit callbacks out of the iOS build graph. Taking
+        // their addresses can emit references even if the table is unused.
+        const methods: []const objc.Method = if (ios) &.{} else &([_]objc.Method{
             .{ .name = "mouseDown:", .imp = &webViewMouseDown, .types = "v@:@" },
-        } ++ nav_drop.methods;
+            .{ .name = "nanouiFileDragAppResigned:", .imp = &fileDragAppResigned, .types = "v@:@" },
+        } ++ nav_drop.methods);
         const webview_class = objc.defineClass(.{
             .name = "NanoUIWebView",
             .superclass = "WKWebView",
-            .methods = if (ios) &.{} else &mac_methods,
+            .methods = methods,
         });
 
         const handler = objc.msg(objc.Object, handler_class, "new", .{});
@@ -107,6 +144,12 @@ pub const Page = struct {
             const store = objc.msg(objc.Object, objc.class("WKWebsiteDataStore"), "nonPersistentDataStore", .{});
             objc.msg(void, config, "setWebsiteDataStore:", .{store});
         }
+        // macOS 10.14+: WebKit reads this private KVC key when creating the page.
+        // Check the backing property first, since KVC throws for an unknown key.
+        if (!ios and options.transparent and objc.hasProperty(config, "_drawsBackground")) {
+            const no = objc.msg(objc.Object, objc.class("NSNumber"), "numberWithBool:", .{objc.NO});
+            objc.msg(void, config, "setValue:forKey:", .{ no, objc.nsString("drawsBackground") });
+        }
         if (options.configure) |f| f(options.configure_ctx, @ptrCast(config));
 
         // Docked: in the app's view, placed by `setFrame`; else the window's.
@@ -131,12 +174,27 @@ pub const Page = struct {
         self.handler = handler;
         self.nav_delegate = nav_delegate;
         if (!ios) nav_drop.registerTypes(webview, options.file_drop != null);
+        if (!ios and options.file_drag) self.monitorFileDragGesture();
         if (!options.defer_initial_load) self.loadUrl(options.url);
         return self;
     }
 
     pub fn destroy(self: *Page) void {
+        self.queue.dead = true;
+        if (!ios) {
+            self.invalidateFileDragGesture();
+            self.file_drag_slot.detach();
+            if (self.file_drag_monitor) |monitor| {
+                const pool = objc.Pool.push();
+                defer pool.pop();
+                objc.msg(void, objc.class("NSEvent"), "removeMonitor:", .{monitor});
+                objc.release(monitor);
+                const center = objc.msg(objc.Object, objc.class("NSNotificationCenter"), "defaultCenter", .{});
+                objc.msg(void, center, "removeObserver:name:object:", .{ self.webview, objc.nsString(app_resigned), @as(?objc.Object, null) });
+            }
+        }
         self.drop_session.onClose();
+        self.downloads.cancelAll(self.queue.gpa);
         const ucc = objc.msg(objc.Object, objc.msg(objc.Object, self.webview, "configuration", .{}), "userContentController", .{});
         objc.msg(void, ucc, "removeScriptMessageHandlerForName:", .{objc.nsString("nanoui")});
         objc.msg(void, self.webview, "stopLoading", .{});
@@ -151,10 +209,9 @@ pub const Page = struct {
         if (self.last_mouse_down) |e| objc.release(e);
         self.clearScope();
         self.queue.deinit();
-        // A scheduled flush frees the page when it runs, a message or drop
-        // being handled when it returns; without any of them, now.
-        if (self.queue.flush_scheduled or self.queue.dispatching or self.drop_busy > 0) return;
-        self.queue.gpa.destroy(self);
+        // A scheduled flush, message dispatch, drop, or download callback frees
+        // the page once it unwinds; without any of them, free now.
+        self.maybeFree();
     }
 
     pub fn enqueue(self: *Page, msg: []const u8, hold: bool) void {
@@ -200,12 +257,57 @@ pub const Page = struct {
         // A screen isn't dragged.
         if (ios) return;
         const ev = self.last_mouse_down orelse return;
+        self.invalidateFileDragGesture();
         objc.msg(void, self.queue.window.nswindow, "performWindowDragWithEvent:", .{ev});
     }
 
+    /// Capture on the main thread before deferring work for this press.
+    pub fn fileDragGesture(self: *const Page) ?FileDrag.Gesture {
+        std.debug.assert(objc.isMainThread());
+        if (ios or self.queue.dead) return null;
+        const gesture = self.file_drag_gesture orelse return null;
+        // AppKit's tracking loops can consume mouse-up before the monitor.
+        return if (self.file_drag_releases == file_drag.releaseCount()) gesture else null;
+    }
+
+    pub fn invalidateFileDragGesture(self: *Page) void {
+        self.file_drag_gesture = null;
+    }
+
+    /// Starts an AppKit session with the specific press captured by the app.
+    pub fn startFileDrag(self: *Page, offer: FileDrag) !void {
+        if (ios) return error.FileDragUnsupported;
+        if (self.fileDragGesture() != offer.gesture) return error.NoFileDragGesture;
+        const event = self.last_mouse_down orelse return error.NoFileDragGesture;
+        // Keep this page alive while AppKit can call back into the app.
+        self.enterDrop();
+        defer self.leaveDrop();
+        try self.file_drag_slot.start(self.queue.window.app.io, self.webview, event, offer, &self.file_drag_gesture, self.file_drag_releases);
+    }
+
+    fn monitorFileDragGesture(self: *Page) void {
+        var block = objc.BlockRet(Page, &.{objc.Object}, ?objc.Object).init(self, fileDragInput);
+        const mask: objc.NSUInteger = (1 << 1) | (1 << 2); // Local left down and up.
+        const monitor = objc.msg(?objc.Object, objc.class("NSEvent"), "addLocalMonitorForEventsMatchingMask:handler:", .{ mask, &block }) orelse return;
+        self.file_drag_monitor = objc.retain(monitor);
+        const center = objc.msg(objc.Object, objc.class("NSNotificationCenter"), "defaultCenter", .{});
+        objc.msg(void, center, "addObserver:selector:name:object:", .{
+            self.webview,                objc.sel("nanouiFileDragAppResigned:"),
+            objc.nsString(app_resigned), @as(?objc.Object, null),
+        });
+    }
+
+    fn fileDragInput(self: *Page, event: objc.Object) ?objc.Object {
+        // A new local press must hit this webview before the gesture arms.
+        self.invalidateFileDragGesture();
+        return event;
+    }
+
     fn loadUrl(self: *Page, url: []const u8) void {
+        self.invalidateFileDragGesture();
         self.drop_session.onNavigate();
         self.clearScope();
+        self.provisional_nav = false;
         self.queue.setCurrent(url);
         // An absolute `http(s)://` URL loads as it is, as WebView2's does;
         // only a path is the app's own, served from its assets.
@@ -224,6 +326,7 @@ pub const Page = struct {
     /// Starts a GET navigation with per-request HTTP headers scoped to `req.url`'s origin.
     pub fn loadRequest(self: *Page, req: window_mod.PageRequest) page_request.Error!void {
         try page_request.validate(req);
+        self.invalidateFileDragGesture();
         self.drop_session.onNavigate();
         return nav.load(Page, self, req);
     }
@@ -253,7 +356,8 @@ fn sendJs(ctx: *anyopaque, js: []const u8) void {
 fn flushJob(ctx: ?*anyopaque) callconv(.c) void {
     const self: *Page = @ptrCast(@alignCast(ctx));
     if (self.queue.dead) {
-        self.queue.gpa.destroy(self);
+        self.queue.flush_scheduled = false;
+        self.maybeFree();
         return;
     }
     self.queue.flush();
@@ -266,16 +370,31 @@ fn didReceiveScriptMessage(self_obj: objc.Object, _: objc.SEL, _: objc.Object, m
     const body = objc.msg(objc.Object, message, "body", .{});
     // The page that sent it, which need not be the window's `page`, and the
     // document in it that did: where the frame is now, not where it was sent.
-    ipc.handlePageMessage(self.queue.window, self, objc.fromNSString(body), messageSource(message));
+    // A frame WebKit doesn't name is the main frame, as navigations take it.
+    const frame = objc.msg(?objc.Object, message, "frameInfo", .{});
+    const is_main = if (frame) |f| objc.msg(objc.BOOL, f, "isMainFrame", .{}) != objc.NO else true;
+    var origin_buf: [512]u8 = undefined;
+    ipc.handlePageMessage(self.queue.window, self, objc.fromNSString(body), messageSource(message, &origin_buf), is_main);
 }
 
 /// The absolute URL of the frame a script message came from
-/// (`message.frameInfo.request.URL`), or "" when WebKit gives none.
-fn messageSource(message: objc.Object) []const u8 {
+/// (`message.frameInfo.request.URL`), or `securityOrigin` when the request
+/// has no URL (about:blank iframes), or "" when WebKit gives none.
+fn messageSource(message: objc.Object, buf: []u8) []const u8 {
     const frame = objc.msg(?objc.Object, message, "frameInfo", .{}) orelse return "";
-    const req = objc.msg(?objc.Object, frame, "request", .{}) orelse return "";
-    const url = objc.msg(?objc.Object, req, "URL", .{}) orelse return "";
-    return objc.fromNSString(objc.msg(?objc.Object, url, "absoluteString", .{}));
+    if (objc.msg(?objc.Object, frame, "request", .{})) |req| {
+        if (objc.msg(?objc.Object, req, "URL", .{})) |url| {
+            const s = objc.fromNSString(objc.msg(?objc.Object, url, "absoluteString", .{}));
+            if (s.len > 0) return s;
+        }
+    }
+    const origin = objc.msg(?objc.Object, frame, "securityOrigin", .{}) orelse return "";
+    const protocol = objc.fromNSString(objc.msg(?objc.Object, origin, "protocol", .{}));
+    const host = objc.fromNSString(objc.msg(?objc.Object, origin, "host", .{}));
+    const port = objc.msg(c_int, origin, "port", .{});
+    if (protocol.len == 0) return "";
+    if (port <= 0) return std.fmt.bufPrint(buf, "{s}://{s}", .{ protocol, host }) catch "";
+    return std.fmt.bufPrint(buf, "{s}://{s}:{d}", .{ protocol, host, port }) catch "";
 }
 
 fn startURLSchemeTask(self_obj: objc.Object, _: objc.SEL, _: objc.Object, task: objc.Object) callconv(.c) void {
@@ -312,5 +431,14 @@ fn webViewMouseDown(self_obj: objc.Object, _: objc.SEL, event: objc.Object) call
     // let go, and WebKit's own press still runs.
     if (self.last_mouse_down) |old| objc.release(old);
     self.last_mouse_down = objc.retain(event);
+    if (!ios and self.file_drag_monitor != null) {
+        self.file_drag_releases = file_drag.releaseCount();
+        self.file_drag_gesture = file_drag.nextGesture();
+    }
     objc.msgSuper(void, self_obj, objc.class("WKWebView"), "mouseDown:", .{event});
+}
+
+fn fileDragAppResigned(view: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) void {
+    const self = objc.getZig(Page, view) orelse return;
+    self.invalidateFileDragGesture();
 }

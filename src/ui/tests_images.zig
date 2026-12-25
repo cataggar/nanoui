@@ -82,7 +82,7 @@ test "sink uploads survive render after pre-sink pixels allocation" {
     defer t.deinit();
     // Sync the first 8 icons into images_texture, then attach the direct GPU sink for icon.8.
     t.renderer.syncImages(&t.text.images);
-    t.text.images.sink = .{ .ctx = &t.renderer, .upload = @TypeOf(t.renderer).uploadImage };
+    t.text.images.sink = .{ .ctx = t.renderer, .upload = @TypeOf(t.renderer.*).uploadImage };
     t.frame();
     const px = try t.render(gpa);
     defer px.deinit(gpa);
@@ -408,4 +408,27 @@ test "raw pixels validate their rows and preserve stride" {
     try testing.expectEqualSlices(u8, buf[16..24], im.pixels[im.side * 4 ..][0..8]);
     try testing.expect(im.info(images.Images.key("short"), .{ .pixels = .{ .bgra = buf[0..8], .width = 2, .height = 2 } }) == null);
     try testing.expect(im.info(images.Images.key("stride"), .{ .pixels = .{ .bgra = &buf, .width = 2, .height = 2, .stride = 4 } }) == null);
+}
+
+test "evictSvgKey drops spec and frees decoded bitmap bytes" {
+    const gpa = testing.allocator;
+    var im: images.Images = .{ .gpa = gpa };
+    defer im.deinit();
+    const doc = "<svg viewBox='0 0 16 16'><rect width='16' height='16' fill='#2563eb'/></svg>";
+    const k1 = std.hash.Wyhash.hash(0x5c6, "svg:old");
+    const b1 = k1;
+    const k2 = std.hash.Wyhash.hash(0x5c6, "svg:keep");
+    const b2 = k2;
+    im.beginPaint();
+    _ = im.infoSvg(k1, doc, .{ .width = 16, .height = 16, .current = .{ 0, 0, 0, 1 }, .base_hash = b1 }).?;
+    _ = im.infoSvg(k2, doc, .{ .width = 16, .height = 16, .current = .{ 0, 0, 0, 1 }, .base_hash = b2 }).?;
+    try testing.expectEqual(@as(usize, 2), im.decoded.count());
+    try testing.expectEqual(@as(usize, 2 * 16 * 16 * 4), im.kept_bytes);
+
+    im.evictSvgKey("svg:old");
+    try testing.expectEqual(@as(usize, 1), im.decoded.count());
+    try testing.expectEqual(@as(usize, 16 * 16 * 4), im.kept_bytes);
+    try testing.expect(!im.svgs.contains(k1));
+    try testing.expect(!im.svg_by_base.contains(b1));
+    try testing.expect(im.svgs.contains(k2));
 }

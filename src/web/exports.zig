@@ -102,6 +102,7 @@ export fn nanoui_web_key(kind: u32, code: u32, mods: u32, typed: u32) u32 {
     c.input.repeat = mods & 16 != 0;
     const mapped_key: ?Key = switch (shortcut.key) {
         Sc.backspace => .backspace,
+        Sc.insert => .insert,
         Sc.forward_delete => .delete,
         Sc.left => .left,
         Sc.right => .right,
@@ -140,7 +141,7 @@ export fn nanoui_web_key(kind: u32, code: u32, mods: u32, typed: u32) u32 {
             return 1;
         }
     }
-    if (shortcut.ctrl and !shortcut.alt and !shortcut.shift and shortcut.key == 'a') {
+    if ((shortcut.ctrl or shortcut.cmd) and !shortcut.alt and !shortcut.shift and shortcut.key == 'a') {
         s.pending_ops.append(s.gpa, .{ .command = .select_all }) catch {};
         s.requestFrame();
         return 1;
@@ -174,12 +175,24 @@ export fn nanoui_web_wheel(x: f32, y: f32, dx: f32, dy: f32) void {
     s.requestFrame();
 }
 
+export fn nanoui_web_theme_changed() void {
+    if (web.active) |s| s.refreshTheme();
+}
 export fn nanoui_web_device_lost() void {
     if (web.active) |s| {
         s.lost = true;
         s.clearPendingInput();
         s.ctx.input.releaseKeys();
     }
+}
+export fn nanoui_web_cancel_input() void {
+    const s = web.active orelse return;
+    const mouse = s.ctx.input.mouse;
+    nanoui_web_pointer(3, mouse.x, mouse.y, 0, 0, 1);
+    s.ctx.input.releaseKeys();
+}
+export fn nanoui_web_use_cpu() void {
+    if (web.active) |s| s.useCpu();
 }
 export fn nanoui_web_device() u32 {
     const s = web.active orelse return 0;
@@ -228,7 +241,9 @@ export fn nanoui_web_snapshot() usize {
     }
     pictures.textures = s.ctx.textures.items;
     pictures.gradients = s.ctx.gradients.items;
-    @import("../ui/raster.zig").draw(snapshot.?, s.instances.items, s.text.mask(), pictures, s.scale, s.theme.background);
+    const raster = @import("../ui/raster.zig");
+    raster.time = @floatCast(s.ctx.time);
+    raster.draw(snapshot.?, s.instances.items, s.text.mask(), pictures, s.scale, s.theme.background);
     return @intFromPtr(pixels.ptr);
 }
 

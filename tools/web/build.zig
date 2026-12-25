@@ -14,13 +14,25 @@ const js_modules = [_][]const u8{
     "nanoui.js",
     "nanoui.d.ts",
     "host.js",
+    "host_glyphs.js",
+    "host_theme.js",
     "input.js",
+    "text_input.js",
+    "semantics.js",
+    "files.js",
+    "capabilities.js",
+    "worker.js",
+    "worker_page.js",
 };
 
-/// Upstream Zig 0.17's unpatched `-fno-llvm` Wasm backend has a `v128` layout
-/// bug; `wazig` fixes it and advertises `"wazig"` in `zig_version_string`.
+/// Upstream Zig's unpatched `-fno-llvm` Wasm backend has a `v128` layout bug.
+/// Wazig fixes it and declares `wazig_version`; older releases named it in
+/// `zig_version_string`.
 pub fn defaultSimd128(use_llvm: ?bool) bool {
-    if (use_llvm == false and std.mem.indexOf(u8, @import("builtin").zig_version_string, "wazig") == null) {
+    const builtin = @import("builtin");
+    const is_wazig = @hasDecl(@import("builtin"), "wazig_version") or
+        std.mem.indexOf(u8, builtin.zig_version_string, "wazig") != null;
+    if (use_llvm == false and !is_wazig) {
         return false;
     }
     return true;
@@ -76,6 +88,7 @@ pub fn hostNanouiModule(b: *std.Build, nanoui_root: std.Build.LazyPath, use_llvm
     opts.addOption(bool, "in_rt", false);
     opts.addOption([]const u8, "version", "0.0.0");
     opts.addOption([]const u8, "backend", "none");
+    opts.addOption(bool, "tester_shares_caches", false);
     const mod = b.createModule(.{
         .root_source_file = nanoui_root.path(b, "src/nanoui.zig"),
         .target = host,
@@ -106,7 +119,7 @@ pub fn schemaModule(
     });
 }
 
-/// Installs a wasm32-wasi command and its browser ES modules side by side.
+/// Installs a wasm32-wasi command, its browser shell and ES modules.
 /// Pass the nanoui dependency's root so this works outside nanoui's tree:
 /// `nanoui.web.install(b, exe, dependency.path("."))`.
 /// Both the executable and nanoui modules must be single-threaded wasm32-wasi.
@@ -149,6 +162,8 @@ pub fn installWithOptions(
         const dest = opts.dts_sub_path orelse b.fmt("web/{s}.d.ts", .{exe.name});
         output.step.dependOn(&b.addInstallFile(dts_file, dest).step);
     }
+    const shell = b.addInstallFile(nanoui_root.path(b, "src/web/app.html"), b.fmt("web/{s}.html", .{exe.name}));
+    output.step.dependOn(&shell.step);
     return &output.step;
 }
 
@@ -177,6 +192,7 @@ fn portableOptions(b: *std.Build, version: []const u8) *std.Build.Step.Options {
     options.addOption(bool, "in_rt", false);
     options.addOption([]const u8, "version", version);
     options.addOption([]const u8, "backend", "auto");
+    options.addOption(bool, "tester_shares_caches", false);
     return options;
 }
 
@@ -294,6 +310,8 @@ fn addWebDemo(b: *std.Build, target: std.Build.ResolvedTarget, options: *std.Bui
     const apps = [_]struct { name: []const u8, path: []const u8 }{
         .{ .name = "counter", .path = "examples/counter/main.zig" },
         .{ .name = "gallery", .path = "examples/gallery/main.zig" },
+        .{ .name = "collection-picker", .path = "examples/collection-picker/main.zig" },
+        .{ .name = "appearance-probe", .path = "tools/web/appearance_probe.zig" },
         .{ .name = "images_test", .path = "tools/web/images_app.zig" },
     };
     for (apps) |app| {
@@ -321,6 +339,21 @@ fn addWebDemo(b: *std.Build, target: std.Build.ResolvedTarget, options: *std.Bui
         .use_llvm = use_llvm,
     });
     step.dependOn(installWithOptions(b, rpc_demo_exe, b.path("."), .{ .rpc_schema = demo_schema_mod }));
+    const capabilities_root = b.createModule(.{
+        .root_source_file = b.path("tools/web/capabilities_probe.zig"),
+        .target = target,
+        .optimize = optimize,
+        .single_threaded = true,
+        .imports = &.{.{ .name = "nanoui", .module = core }},
+    });
+    const capabilities = b.addExecutable(.{
+        .name = "capabilities-probe",
+        .root_module = capabilities_root,
+        .use_llvm = use_llvm,
+    });
+    capabilities.rdynamic = true;
+    step.dependOn(&b.addInstallArtifact(capabilities, .{ .dest_dir = .{ .override = .{ .custom = "web" } } }).step);
+    step.dependOn(&b.addInstallFile(b.path("tools/web/capabilities.html"), "web/capabilities.html").step);
     for ([_][]const u8{ "index.html", "worker.js" }) |file| {
         step.dependOn(&b.addInstallFile(b.path(b.fmt("src/web/{s}", .{file})), b.fmt("web/{s}", .{file})).step);
     }

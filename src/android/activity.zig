@@ -18,6 +18,7 @@ const calls = @import("calls.zig");
 const launch = @import("launch.zig");
 const Config = @import("config.zig").Config;
 const Event = @import("event.zig").Event;
+const ui_jobs = @import("ui_jobs.zig");
 
 /// What the activity tells the app's thread.
 pub const Command = union(enum) {
@@ -71,6 +72,7 @@ pub var ui_config: Config = .{};
 /// stay readable from any thread after the activity goes.
 pub var files_dir: [512:0]u8 = @splat(0);
 pub var external_dir: [512:0]u8 = @splat(0);
+pub var started: bool = false;
 pub var resumed: bool = false;
 pub var focused: bool = false;
 pub var destroying: bool = false;
@@ -194,10 +196,13 @@ fn apply(cmd: Command) void {
         },
         .insets => |i| insets = i,
         .config => |c| config = c,
+        .start => started = true,
+        .stop => started = false,
         .resume_ => resumed = true,
         .pause => resumed = false,
         .focus => |f| focused = f,
         .destroy => {
+            started = false;
             lock();
             destroying = true;
             unlock();
@@ -294,6 +299,7 @@ pub fn poll(timeout_ms: c_int) void {
         ident_source => if (sources.get(@intFromPtr(data))) |s| s.fire(s, events),
         else => {},
     }
+    @import("share_text.zig").drain();
     if (frame_due) {
         frame_due = false;
         if (on_frame) |f| f();
@@ -302,6 +308,8 @@ pub fn poll(timeout_ms: c_int) void {
 
 /// Wakes the app's thread's loop (a flag changed for it).
 pub fn wake() void {
+    lock();
+    defer unlock();
     if (looper) |l| ndk.ALooper_wake(l);
 }
 
@@ -312,43 +320,41 @@ pub fn finish() void {
 
 // Java's thread's jobs.
 
-const Job = struct {
-    ctx: ?*anyopaque,
-    func: *const fn (ctx: ?*anyopaque, env: jni.Env) void,
-};
-
-var jobs: std.ArrayList(Job) = .empty;
-var jobs_fd: c_int = -1;
-var ui_looper: ?*ndk.ALooper = null;
+const JobHost = ui_jobs.Host(struct {
+    pub fn lock() void {
+        _ = std.c.pthread_mutex_lock(&mutex);
+    }
+    pub fn unlock() void {
+        _ = std.c.pthread_mutex_unlock(&mutex);
+    }
+    pub fn canQueue() bool {
+        return activity != null and !destroying;
+    }
+    pub fn currentEnv(_: void) ?jni.Env {
+        return if (activity) |a| a.env else null;
+    }
+    pub fn clearActivity() void {
+        activity = null;
+    }
+    pub fn newEventFd() c_int {
+        return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    }
+    pub fn closeFd(fd: c_int) void {
+        _ = close(fd);
+    }
+});
 
 /// Calls `func(ctx, env)` on the activity's thread (Java's) soon, from any
 /// thread: for Java's classes that must be used there (dialogs, views).
 /// Not called if the activity goes first: `func` must then not be needed.
 pub fn onUiThread(ctx: ?*anyopaque, func: *const fn (ctx: ?*anyopaque, env: jni.Env) void) bool {
-    lock();
-    defer unlock();
-    if (activity == null or destroying) return false;
-    jobs.append(std.heap.c_allocator, .{ .ctx = ctx, .func = func }) catch return false;
-    const one: u64 = 1;
-    _ = std.c.write(jobs_fd, std.mem.asBytes(&one), 8);
-    return true;
+    return JobHost.push(.{ .ctx = ctx, .func = func, .discard = null });
 }
 
-fn onJobs(fd: c_int, _: c_int, _: ?*anyopaque) callconv(.c) c_int {
-    var n: u64 = 0;
-    _ = std.c.read(fd, std.mem.asBytes(&n), 8);
-    while (true) {
-        lock();
-        if (jobs.items.len == 0 or activity == null) {
-            jobs.clearRetainingCapacity();
-            unlock();
-            break;
-        }
-        const job = jobs.orderedRemove(0);
-        unlock();
-        job.func(job.ctx, activity.?.env);
-    }
-    return 1;
+/// The queued job owns ctx on success. Its discard callback releases ctx
+/// if the activity retires before the job runs.
+pub fn onUiThreadOwned(ctx: ?*anyopaque, func: *const fn (?*anyopaque, jni.Env) void, discard: *const fn (?*anyopaque) void) bool {
+    return JobHost.push(.{ .ctx = ctx, .func = func, .discard = discard });
 }
 
 // The activity's callbacks, on its thread.
@@ -442,18 +448,10 @@ fn retire(a: *ndk.ANativeActivity) void {
     // (and its Java objects) go.
     if (thread) |t| t.join();
     thread = null;
-    if (ui_looper) |l| {
-        _ = ndk.ALooper_removeFd(l, jobs_fd);
-        ndk.ALooper_release(l);
-    }
-    ui_looper = null;
-    lock();
-    jobs.clearAndFree(std.heap.c_allocator);
-    activity = null;
-    unlock();
-    _ = close(jobs_fd);
+    @import("share_text.zig").reset();
+    @import("document_read.zig").reset();
+    JobHost.detach();
     _ = close(commands_fd);
-    jobs_fd = -1;
     commands_fd = -1;
     if (argv.items.len > 1) for (argv.items[1..]) |arg| std.heap.c_allocator.free(std.mem.span(arg));
     launch.unsetExtras();
@@ -502,6 +500,7 @@ pub fn create(a: *ndk.ANativeActivity) void {
     ui_config = config;
     copyPath(&files_dir, a.internalDataPath);
     copyPath(&external_dir, a.externalDataPath orelse a.internalDataPath);
+    started = false;
     resumed = false;
     focused = false;
     destroying = false;
@@ -516,12 +515,7 @@ pub fn create(a: *ndk.ANativeActivity) void {
     bars.edgeToEdge(a.env, a.clazz, a.sdkVersion);
     launch.readExtras(a.env, a.clazz, &argv);
     commands_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    jobs_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    ui_looper = ndk.ALooper_forThread();
-    if (ui_looper) |l| {
-        ndk.ALooper_acquire(l);
-        _ = ndk.ALooper_addFd(l, jobs_fd, 3, ndk.LOOPER_EVENT_INPUT, onJobs, null);
-    }
+    JobHost.attach();
     running = true;
     thread = std.Thread.spawn(.{ .stack_size = 8 << 20 }, appThread, .{a.vm}) catch {
         running = false;
@@ -542,7 +536,9 @@ fn copyPath(buf: *[512:0]u8, path: ?[*:0]const u8) void {
 fn appThread(vm: jni.VM) void {
     const l = ndk.ALooper_prepare(ndk.LOOPER_PREPARE_ALLOW_NON_CALLBACKS);
     ndk.ALooper_acquire(l);
+    lock();
     looper = l;
+    unlock();
     app_thread = std.Thread.getCurrentId();
     _ = ndk.ALooper_addFd(l, commands_fd, ident_commands, ndk.LOOPER_EVENT_INPUT, null, null);
     env = jni.attach(vm);
@@ -563,10 +559,13 @@ fn appThread(vm: jni.VM) void {
     unlock();
     if (env) |e| {
         @import("dialog.zig").threadEnded(e);
+        @import("glyphs.zig").threadEnded(e);
         jni.detach(vm);
     }
     env = null;
+    lock();
     looper = null;
+    unlock();
     app_thread = null;
     ndk.ALooper_release(l);
 }

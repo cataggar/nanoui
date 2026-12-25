@@ -66,6 +66,30 @@ test "a window's client area is the size that was asked, borderless or not" {
     }
 }
 
+test "a window with a material under its own title bar has the client size that was asked" {
+    const app = try makeApp(testing.allocator);
+    defer app.destroy();
+    var p: Page = .{};
+    const win = try app.newWindow(.{
+        .width = 320,
+        .height = 240,
+        .visible = false,
+        .title_bar = .hidden,
+        .composition_ready = true,
+        .content = .{ .view = .init(&p, Page.view) },
+    });
+    const h = win.hwnd orelse return error.SkipZigTest;
+    // Twice: a size kept and asked for again must not grow.
+    for (0..2) |_| {
+        var r: w.RECT = .{};
+        _ = w.GetClientRect(h, &r);
+        const s = win.dpiScale();
+        try testing.expectEqual(@as(i32, @intFromFloat(320 * s)), r.right);
+        try testing.expectEqual(@as(i32, @intFromFloat(240 * s)), r.bottom);
+        win.setSize(@as(f64, @floatFromInt(r.right)) / s, @as(f64, @floatFromInt(r.bottom)) / s);
+    }
+}
+
 test "setSize keeps SWP_NOACTIVATE and preserves foreground activation" {
     const gpa = testing.allocator;
     const app = try makeApp(gpa);
@@ -356,6 +380,52 @@ test "runSeconds hands the launch's URLs to on_open_urls, once" {
     try testing.expectEqualStrings("alchemist://open?project=1", Got.first[0..Got.len]);
 }
 
+test "WM_ACTIVATEAPP reaches on_active once per change of the app's, and its last window's going ends it" {
+    const gpa = testing.allocator;
+    const app = try makeApp(gpa);
+    errdefer app.destroy();
+    const Heard = struct {
+        calls: usize = 0,
+        last: ?bool = null,
+        fn on(ctx: ?*anyopaque, active: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            self.last = active;
+        }
+    };
+    var heard: Heard = .{};
+    app.options.ctx = &heard;
+    app.options.on_active = Heard.on;
+    var p: Page = .{};
+    const a = try app.newWindow(.{ .title = "a", .width = 200, .height = 120, .visible = false, .content = .{ .view = .init(&p, Page.view) } });
+    const b = try app.newWindow(.{ .title = "b", .width = 200, .height = 120, .visible = false, .content = .{ .view = .init(&p, Page.view) } });
+    const ha = a.hwnd orelse return error.SkipZigTest;
+    const hb = b.hwnd orelse return error.SkipZigTest;
+    // Windows tells every top-level window of the app: the app hears it once.
+    _ = w.SendMessageW(ha, w.WM_ACTIVATEAPP, 1, 0);
+    _ = w.SendMessageW(hb, w.WM_ACTIVATEAPP, 1, 0);
+    try testing.expectEqual(@as(usize, 1), heard.calls);
+    try testing.expectEqual(@as(?bool, true), heard.last);
+    _ = w.SendMessageW(ha, w.WM_ACTIVATEAPP, 0, 0);
+    _ = w.SendMessageW(hb, w.WM_ACTIVATEAPP, 0, 0);
+    try testing.expectEqual(@as(usize, 2), heard.calls);
+    try testing.expectEqual(@as(?bool, false), heard.last);
+    _ = w.SendMessageW(hb, w.WM_ACTIVATEAPP, 1, 0);
+    try testing.expectEqual(@as(usize, 3), heard.calls);
+    // One window goes, one stays: still active. The last goes: not.
+    a.destroyNow();
+    try testing.expectEqual(@as(usize, 3), heard.calls);
+    b.destroyNow();
+    try testing.expectEqual(@as(usize, 4), heard.calls);
+    try testing.expectEqual(@as(?bool, false), heard.last);
+    // Active again, then the app is destroyed: going is not a change it hears.
+    const c = try app.newWindow(.{ .title = "c", .width = 200, .height = 120, .visible = false, .content = .{ .view = .init(&p, Page.view) } });
+    _ = w.SendMessageW(c.hwnd.?, w.WM_ACTIVATEAPP, 1, 0);
+    try testing.expectEqual(@as(usize, 5), heard.calls);
+    app.destroy();
+    try testing.expectEqual(@as(usize, 5), heard.calls);
+}
+
 test "should_terminate keeps the app running until it says yes" {
     const gpa = testing.allocator;
     const app = try makeApp(gpa);
@@ -381,4 +451,39 @@ test "should_terminate keeps the app running until it says yes" {
     try testing.expect(app.stopping);
     app.quit();
     try testing.expectEqual(@as(u32, 2), g.asked);
+}
+
+const Settings = struct {
+    opened: u32 = 0,
+    clicked: u32 = 0,
+    fn open(ctx: ?*anyopaque) void {
+        const s: *Settings = @ptrCast(@alignCast(ctx.?));
+        s.opened += 1;
+    }
+    fn click(s: *Settings, _: *@import("../menu_accel.zig").Item) void {
+        s.clicked += 1;
+    }
+};
+
+test "a .settings item's keys call on_settings, or its own click" {
+    const app = try makeApp(testing.allocator);
+    defer app.destroy();
+    var s: Settings = .{};
+    try app.setMenu(&.{.{ .label = "Tools", .submenu = &.{
+        .{ .role = .settings, .accelerator = "CmdOrCtrl+," },
+        .{ .role = .settings, .accelerator = "CmdOrCtrl+Shift+,", .click = .of(&s, Settings.click) },
+    } }});
+    const keys: ui.Shortcut = .{ .key = ',', .ctrl = true };
+    // With nothing to call, the keys go on to the view.
+    try testing.expect(!app.accelerator(keys));
+    app.options.ctx = &s;
+    app.options.on_settings = Settings.open;
+    try testing.expect(app.accelerator(keys));
+    try testing.expect(app.accelerator(.{ .key = ',', .ctrl = true, .shift = true }));
+    try testing.expectEqual(@as(u32, 1), s.opened);
+    try testing.expectEqual(@as(u32, 1), s.clicked);
+}
+
+test {
+    _ = @import("window_timer.zig");
 }

@@ -30,7 +30,7 @@ cbuffer Params : register(b0) {
     int    frame_height; // 48  the frame's rows
     int    radius;       // 52  blur: the radius in texels
     float  sigma;        // 56  blur: the sigma in texels
-    float  pad0;         // 60  (d3d11.zig's `pane`)
+    float  time;         // 60  the frame's clock, as shader.glsl's `time`
     int2   dir;          // 64  blur: (1, 0) or (0, 1)
     int    start_instance; // 72  the first instance of this draw
     float  rgb_text;     // 76  0: grayscale reverse proof; 1: native RGB
@@ -55,13 +55,9 @@ struct Instance {
     float  border_width; // blur radius for shadows
     float  kind;
     float  clip_round;   // corners * 4096 + radius (gpu.zig's clipRound)
-    // These are declared to keep the stride at 192 bytes, which is what
-    // gpu.zig's `Instance` is. Without them the structured buffer steps 96 bytes
-    // per element and every instance after the first reads another's fields --
-    // which showed up as the D3D11/CPU parity tests failing, not as an obvious
-    // misdraw. Motion is animated on the CPU and arrives already baked into
-    // `rect`, `color` and `uv`; of these only the faces (`vel.zw`) and the
-    // turn are read here, as shader.glsl reads them.
+    // Trailing fields keep the stride at 192 bytes (gpu.zig's Instance).
+    // xf.y is spin rad/s and pulse is the breath; both are applied here
+    // from `time`, as shader.glsl does.
     float4 xf;           // angle0 rad, spin rad/s, pivot x, pivot y
     float4 pulse;        // period s, scale_amp, alpha_low, unused
     float4 vel;          // blur vector x, y in points, face, mirror x
@@ -78,6 +74,7 @@ Texture2D<float4> native_atlas : register(t4);
 // bound by d3d11.zig for that instance's draw alone, as shader.metal's
 // `frame` is. Sampled as pictures are (linear, clamped).
 Texture2D<float4> frame_tex : register(t5);
+StructuredBuffer<float4> grads : register(t6);
 SamplerState sampler_atlas : register(s1);
 SamplerState sampler_images : register(s2);
 
@@ -95,6 +92,7 @@ struct Varyings {
     nointerpolation float4 i_uv : TEXCOORD6;
     nointerpolation float4 i_clip : TEXCOORD7;
     nointerpolation float4 i_misc : TEXCOORD8;
+    nointerpolation float v_pulse_alpha : TEXCOORD10;
 };
 
 // Target 1 is the destination's per-channel inverse blend factor. Ordinary
@@ -133,17 +131,22 @@ Varyings quad_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
         p = vid == 0 ? a.uv.xy : (vid == 1 ? a.uv.zw : a.border_color.xy);
     }
     float2 local = p - a.rect.xy;
+    float pulse_alpha = 1.0;
+    float angle = a.xf.x + a.xf.y * time;
     // The reverse of a card is seen through it: mirrored across its middle.
     if (a.vel.z == 2.0 && a.kind != 6.0 && a.kind != 7.0) p.x = 2.0 * a.vel.w - p.x;
-    // A box turned about its pivot (`xf`: the angle, the pivot's x, y), as
-    // shader.metal turns it; the spin (`xf.y`) is the CPU's, as raster.zig
-    // reads only the angle. The box's own coordinates stay unturned.
     bool mapped = a.kind == 8.0 && any(a.border_color != float4(0.0, 0.0, 0.0, 0.0));
-    if ((a.xf.x != 0.0 || mapped) && a.kind != 6.0 && a.kind != 7.0) {
+    if ((angle != 0.0 || a.pulse.x > 0.0 || mapped) && a.kind != 6.0 && a.kind != 7.0) {
         float2 d = p - a.xf.zw;
-        float ca = cos(a.xf.x), sa = sin(a.xf.x);
-        d = float2(ca * d.x - sa * d.y, sa * d.x + ca * d.y);
-        // A texture's linear map (`gpu.affine`), after its turn.
+        if (a.pulse.x > 0.0) {
+            float s = 0.5 - 0.5 * cos(6.28318530718 * time / a.pulse.x);
+            d *= 1.0 + a.pulse.y * (2.0 * s - 1.0);
+            pulse_alpha = lerp(a.pulse.z, 1.0, s);
+        }
+        if (angle != 0.0) {
+            float ca = cos(angle), sa = sin(angle);
+            d = float2(ca * d.x - sa * d.y, sa * d.x + ca * d.y);
+        }
         if (mapped) d = float2(a.border_color.x * d.x + a.border_color.y * d.y, a.border_color.z * d.x + a.border_color.w * d.y);
         p = a.xf.zw + d;
     }
@@ -174,6 +177,7 @@ Varyings quad_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     o.i_uv = a.uv;
     o.i_clip = a.clip;
     o.i_misc = float4(a.radius, a.border_width, a.kind, a.clip_round);
+    o.v_pulse_alpha = pulse_alpha;
     return o;
 }
 
@@ -272,20 +276,10 @@ float blur_along_x(float x, float y, float sigma, float corner, float2 half_size
     return integral.y - integral.x;
 }
 
-float shadow_alpha(float2 p, float2 half_size, float corner, float sigma) {
-    float low = p.y - half_size.y;
-    float high = p.y + half_size.y;
-    float start = clamp(-3.0 * sigma, low, high);
-    float end = clamp(3.0 * sigma, low, high);
-    float step = (end - start) / 4.0;
-    float y = start + step * 0.5;
-    float alpha = 0.0;
-    for (int k = 0; k < 4; k++) {
-        alpha += blur_along_x(p.x, p.y - y, sigma, corner, half_size) * gaussian(y, sigma) * step;
-        y += step;
-    }
-    return alpha;
-}
+// Shadows, dithering, and multi-stop gradient helpers live in corner_sdf.hlsl.
+float shadow_alpha(float2 p, float2 half_size, float corner, float sigma);
+float shadow_dither(float2 pos);
+float4 gradient_stops(float4 uv, float y);
 
 // A line, as shader.metal's line_color, smoothed by its exact gradient.
 float4 line_color(Varyings v) {
@@ -428,11 +422,13 @@ float4 shade(Varyings v) {
             if (r < 0.0) rb = -rb;
             a *= clamp(corner_sdf_aa(p - v.i_uv.xy, max(half_size - v.i_uv.z, float2(0.0, 0.0)), rb).x + 0.5, 0.0, 1.0);
         }
+        if (a > 0.0) a = clamp(a + shadow_dither(v.pos.xy), 0.0, 1.0);
         return float4(v.i_color.rgb * a, a);
     }
     // Premultiplied: the border is laid over the fill (see shader.metal).
     float4 fill = v.i_color;
-    if (v.i_uv.y > 0.5 && v.i_uv.y < 1.5) {
+    if (v.i_uv.y > 1.5) fill = gradient_stops(v.i_uv, v.v_local.y);
+    else if (v.i_uv.y > 0.5) {
         float gr = floor(v.i_uv.z / 256.0), gb = floor(v.i_uv.w / 256.0);
         float4 bottom = float4(gr, v.i_uv.z - gr * 256.0, gb, v.i_uv.w - gb * 256.0) / 255.0;
         fill = lerp(fill, bottom, saturate(v.v_local.y / max(v.i_rect.w, 1e-4)));
@@ -456,16 +452,16 @@ Pixel quad_ps(Varyings v) {
         float fade = 1.0;
         if (v.i_border_color.z > 0.0) fade = min(fade, clamp((v.v_world.y - v.i_border_color.x) / v.i_border_color.z, 0.0, 1.0));
         if (v.i_border_color.w > 0.0) fade = min(fade, clamp((v.i_border_color.y - v.v_world.y) / v.i_border_color.w, 0.0, 1.0));
-        return scalar_pixel(frame_tex.Load(int3(int2(v.pos.xy), 0)) * (v.i_color.a * fade * clip_cover));
+        return scalar_pixel(frame_tex.Load(int3(int2(v.pos.xy), 0)) * (v.i_color.a * fade * clip_cover * v.v_pulse_alpha));
     }
     if (v.i_misc.z == 9.0) return scalar_pixel(float4(0.0, 0.0, 0.0, 0.0));
-    if (v.i_misc.z == 13.0) {
+    if (v.i_misc.z == 14.0) {
         uint blob = uint(v.i_border_color.x + 0.5) | (uint(v.i_border_color.y + 0.5) << 16u);
         float2 ems_per_pixel = float2(length(float2(slug_duv_dx.x, slug_duv_dy.x)), length(float2(slug_duv_dx.y, slug_duv_dy.y)));
         float a = slug_coverage(blob, v.v_uv, ems_per_pixel) * v.i_color.a;
         if (v.i_misc.y > 0.0) a *= clamp((v.i_misc.x - v.v_world.x) / v.i_misc.y, 0.0, 1.0);
-        return scalar_pixel(float4(v.i_color.rgb * a, a) * clip_cover);
+        return scalar_pixel(float4(v.i_color.rgb * a, a) * (clip_cover * v.v_pulse_alpha));
     }
-    if (v.i_misc.z == 1.0) return glyph_pixel(v, clip_cover);
-    return scalar_pixel(shade(v) * clip_cover);
+    if (v.i_misc.z == 1.0) return glyph_pixel(v, clip_cover * v.v_pulse_alpha);
+    return scalar_pixel(shade(v) * (clip_cover * v.v_pulse_alpha));
 }

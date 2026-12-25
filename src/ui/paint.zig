@@ -12,10 +12,12 @@ const ctx_mod = @import("context.zig");
 const Context = ctx_mod.Context;
 const none = ctx_mod.none;
 const skirt = @import("retain.zig").skirt;
+const icon_set = @import("icon_set.zig");
 
 pub fn paint(c: *Context, out: *std.ArrayList(metal.Instance)) void {
     out.clearRetainingCapacity();
-    if (out.capacity < 4096) out.ensureTotalCapacity(c.gpa, 4096) catch {};
+    const want = @max(@as(usize, 4096), c.nodes.items.len * 2);
+    if (out.capacity < want) out.ensureTotalCapacity(c.gpa, want) catch {};
     c.scrollbars.clearRetainingCapacity();
     c.text.images.beginPaint();
     c.layers.clearRetainingCapacity();
@@ -35,6 +37,7 @@ pub fn paint(c: *Context, out: *std.ArrayList(metal.Instance)) void {
         paintNode(c, out, idx, types.Rect.infinite, 1, false, 0, false);
     }
     c.layer_root = std.math.maxInt(u32);
+    c.text.images.endPaint(out.items);
 }
 
 fn snap(v: f32, scale: f32) f32 {
@@ -93,12 +96,7 @@ fn imageSide(im: ctx_mod.Content.Image, rect: [4]f32, scale: f32) u32 {
     return @intFromFloat(@max(1, @min(1e6, @ceil(@max(w, h) * scale))));
 }
 
-/// The part `p` (0 to 1) of a picture at `uv` in the atlas.
-fn partOf(uv: [4]f32, p: [4]f32) [4]f32 {
-    const w = uv[2] - uv[0];
-    const h = uv[3] - uv[1];
-    return .{ uv[0] + w * p[0], uv[1] + h * p[1], uv[0] + w * p[2], uv[1] + h * p[3] };
-}
+const partOf = @import("images.zig").partOf;
 
 /// `scrolled`: how far the scrolling boxes it's in have scrolled it up.
 fn paintNode(c: *Context, out: *std.ArrayList(metal.Instance), index: u32, clip_in: types.Rect, opacity_in: f32, selectable_in: bool, scrolled: f32, xform_in: bool) void {
@@ -107,6 +105,8 @@ fn paintNode(c: *Context, out: *std.ArrayList(metal.Instance), index: u32, clip_
     const n: *const ctx_mod.Node = c.node(index);
     const st = &n.style;
     const xform_here = xform_in or paint_slug.hasGeometricTransform(c, n);
+    // Under Reduce Motion a spinner rests at its angle and a pulse is still.
+    const spin: f32 = if (c.reduce_motion or c.reduced_motion) 0 else st.spin;
     // A higher layer is drawn later, over the page.
     if (st.layer > 0 and index != c.layer_root) {
         c.layers.append(c.gpa, index) catch {};
@@ -141,6 +141,9 @@ fn paintNode(c: *Context, out: *std.ArrayList(metal.Instance), index: u32, clip_
     const unshifted_skirt: types.Rect = .{ .x = skirt_clip.x - proj[0], .y = skirt_clip.y - proj[1], .w = skirt_clip.w, .h = skirt_clip.h };
     const painted = box_r.intersect(unshifted_skirt);
     const hit_painted = r.intersect(skirt_clip);
+    // What shows of the box, before the glide moves it.
+    const clip_box = if (gliding) box_r.intersect(unshifted_clip) else visible;
+    if ((painted.w <= 0 or painted.h <= 0) and !n.paint_escape and !selectable and c.selection.cover == null and r.w >= n.measured.w - 0.01 and r.h >= n.measured.h - 0.01) return;
     const open_group = st.group and total_opacity < 0.999 and !c.painting_group;
     const opacity = if (open_group) 1.0 else total_opacity;
     var group_rect: [4]f32 = .{ 0, 0, 0, 0 };
@@ -166,21 +169,21 @@ fn paintNode(c: *Context, out: *std.ArrayList(metal.Instance), index: u32, clip_
         });
     };
     const clip4 = metal.clip4(clip);
-    const moving = gliding or blk: {
-        if (!c.animating) break :blk false;
-        const prev = c.prev_rects.get(n.id) orelse break :blk false;
-        break :blk @abs(r.x - prev.x) > 0.01 or @abs(r.y - prev.y) > 0.01 or @abs(r.w - prev.w) > 0.01 or @abs(r.h - prev.h) > 0.01;
-    };
-    const sx0 = if (moving) box_r.x else snap(box_r.x, c.scale);
-    const sy0 = if (moving) box_r.y else snap(box_r.y, c.scale);
-    const sw = if (moving) box_r.w else snap(box_r.w, c.scale);
-    const sh_h = if (moving) box_r.h else snap(box_r.h, c.scale);
-    const rect4: [4]f32 = .{ sx0, sy0, sw, sh_h };
     const rad: f32 = if (st.corner_circular) -st.radius else st.radius;
     // What the box and its subtree emit, for `Style.scale`.
     const start = out.items.len;
 
     if (painted.w > 0 and painted.h > 0) {
+        const moving = gliding or blk: {
+            if (!c.animating) break :blk false;
+            const prev = c.prev_rects.get(n.id) orelse break :blk false;
+            break :blk @abs(r.x - prev.x) > 0.01 or @abs(r.y - prev.y) > 0.01 or @abs(r.w - prev.w) > 0.01 or @abs(r.h - prev.h) > 0.01;
+        };
+        const sx0 = if (moving) box_r.x else snap(box_r.x, c.scale);
+        const sy0 = if (moving) box_r.y else snap(box_r.y, c.scale);
+        const sw = if (moving) box_r.w else snap(box_r.w, c.scale);
+        const sh_h = if (moving) box_r.h else snap(box_r.h, c.scale);
+        const rect4: [4]f32 = .{ sx0, sy0, sw, sh_h };
         if (st.shadow) |sh| paintShadow(c, out, sh, box_r, rad, opacity, clip4);
         for (st.shadows) |sh| paintShadow(c, out, sh, box_r, rad, opacity, clip4);
         // Glass takes the background's place.
@@ -199,7 +202,7 @@ fn paintNode(c: *Context, out: *std.ArrayList(metal.Instance), index: u32, clip_
         });
         switch (n.content) {
             .text => |*t| paintText(c, out, index, n, t, clip4, opacity, selectable, moving, t.style.vector or (c.auto_vector_text and xform_here)),
-            .icon => |ic| if (c.text.atlas.symbol(ic.name, ic.size, @backingInt(ic.weight))) |sp| {
+            .icon => |ic| if (icon_set.sprite(&c.text.atlas, ic.name, ic.size, @backingInt(ic.weight))) |sp| {
                 // Centered in its box, which may be larger (a fixed frame).
                 const inner = r.inset(st.padding);
                 const cx = inner.x + (inner.w - (sp.w + 2 * sp.x)) / 2;
@@ -214,7 +217,8 @@ fn paintNode(c: *Context, out: *std.ArrayList(metal.Instance), index: u32, clip_
                     .clip = clip4,
                 });
             },
-            .image => |im| if (c.text.images.get(im.key, im.source, imageSide(im, rect4, c.scale))) |e| push(c, out, .{
+            // Packed when the paint ends, those in view before the skirt's.
+            .image => |im| if (c.text.images.use(im.key, im.source, imageSide(im, rect4, c.scale), clip_box.w > 0 and clip_box.h > 0, out.items.len, im.part)) |e| push(c, out, .{
                 .rect = if (im.snap) .{ snap(r.x, c.scale), snap(r.y, c.scale), r.w, r.h } else rect4,
                 .color = .{ 1, 1, 1, im.opacity * opacity },
                 // A tint (alpha above 0) fills the picture's shape instead.
@@ -236,7 +240,7 @@ fn paintNode(c: *Context, out: *std.ArrayList(metal.Instance), index: u32, clip_
                 // map (`gpu.affine`), about the pivot set here, which the
                 // rotation below then leaves as it is.
                 .border_color = tx.affine,
-                .xf = if (std.mem.eql(f32, &tx.affine, &.{ 0, 0, 0, 0 })) .{ 0, 0, 0, 0 } else .{ st.rotation, st.spin, r.x + r.w * st.rotation_anchor.x, r.y + r.h * st.rotation_anchor.y },
+                .xf = if (std.mem.eql(f32, &tx.affine, &.{ 0, 0, 0, 0 })) .{ 0, 0, 0, 0 } else .{ st.rotation, spin, r.x + r.w * st.rotation_anchor.x, r.y + r.h * st.rotation_anchor.y },
             }),
             .hole => |radius| push(c, out, .{ .rect = rect4, .color = .{ 0, 0, 0, 1 }, .radius = radius, .kind = metal.Kind.hole, .clip = clip4 }),
             .canvas => |cv| paintCanvas(c, out, cv, r, if (gliding) r.intersect(unshifted_clip) else visible, clip4, metal.clip4(r.intersect(unshifted_skirt)), opacity),
@@ -247,11 +251,10 @@ fn paintNode(c: *Context, out: *std.ArrayList(metal.Instance), index: u32, clip_
     // Each axis routes through the same clipped, paint-ordered regions.
     if (st.scroll_x and visible.w > 0 and visible.h > 0) c.next_hits.append(c.gpa, .{ .id = n.id, .index = index, .rect = visible, .scroll = false, .scroll_x = true }) catch {};
     // Over the scrolling boxes behind it, never hot itself.
-    if (st.wheel and visible.w > 0 and visible.h > 0) c.next_hits.append(c.gpa, .{ .id = n.id, .index = index, .rect = visible, .scroll = true, .wheel = true }) catch {};
+    if (st.wheel and visible.w > 0 and visible.h > 0) c.next_hits.append(c.gpa, .{ .id = n.id, .index = index, .rect = visible, .scroll = true, .wheel = true, .text = n.text_input, .swipe = n.swipe_input }) catch {};
     if (st.occlude and !st.wheel and visible.w > 0 and visible.h > 0) c.next_hits.append(c.gpa, .{ .id = n.id, .index = index, .rect = visible, .scroll = true, .occlude = true }) catch {};
 
     var child_clip = clip;
-    const clip_box = if (gliding) box_r.intersect(unshifted_clip) else visible;
     if (st.clip or st.scroll_x) child_clip = clip_box;
     if (st.scroll) {
         child_clip = clip_box;
@@ -289,7 +292,7 @@ fn paintNode(c: *Context, out: *std.ArrayList(metal.Instance), index: u32, clip_
     if (proj[0] != 0 or proj[1] != 0) for (out.items[start..]) |*it| {
         it.rect[0] += proj[0];
         it.rect[1] += proj[1];
-        if ((it.kind == metal.Kind.text or it.kind == metal.Kind.vector_text) and it.border_width > 0) {
+        if (metal.isText(it.kind) and it.border_width > 0) {
             it.radius += proj[0];
         }
         if (it.kind == metal.Kind.segment or it.kind == metal.Kind.triangle) {
@@ -307,8 +310,8 @@ fn paintNode(c: *Context, out: *std.ArrayList(metal.Instance), index: u32, clip_
         };
     };
 
-    if (st.spin != 0) c.time_driven = .fast;
-    const pulse = if (c.reduce_motion) null else st.pulse;
+    if (spin != 0) c.time_driven = .fast;
+    const pulse = if (c.reduce_motion or c.reduced_motion) null else st.pulse;
     if (pulse != null and c.time_driven == .none) c.time_driven = .slow;
     if (st.face != .both) for (out.items[start..]) |*inst| {
         if (inst.vel[2] == 0) inst.vel = .{ inst.vel[0], inst.vel[1], @floatFromInt(@backingInt(st.face)), r.x + r.w * 0.5 };
@@ -320,14 +323,14 @@ fn paintNode(c: *Context, out: *std.ArrayList(metal.Instance), index: u32, clip_
             if (std.mem.eql(f32, &inst.turn, &.{ 0, 0, 0, 0 })) inst.turn = t4;
         }
     }
-    if (st.rotation != 0 or st.spin != 0 or pulse != null) {
+    if (st.rotation != 0 or spin != 0 or pulse != null) {
         const px = r.x + r.w * st.rotation_anchor.x;
         const py = r.y + r.h * st.rotation_anchor.y;
         const p4: [4]f32 = if (pulse) |p| .{ p.period, p.scale_amp, p.alpha_low, 0 } else .{ 0, 0, 1, 0 };
         for (out.items[start..]) |*inst| {
             if (inst.kind == metal.Kind.layer_begin or inst.kind == metal.Kind.layer_end) continue;
             if (inst.xf[0] == 0 and inst.xf[1] == 0 and inst.xf[2] == 0 and inst.xf[3] == 0 and inst.pulse[0] == 0 and inst.pulse[1] == 0) {
-                inst.xf = .{ st.rotation, st.spin, px, py };
+                inst.xf = .{ st.rotation, spin, px, py };
                 inst.pulse = p4;
             }
         }
@@ -338,7 +341,7 @@ fn paintNode(c: *Context, out: *std.ArrayList(metal.Instance), index: u32, clip_
             const vy = r.y - prev.y;
             if (@sqrt(vx * vx + vy * vy) > 2) {
                 for (out.items[start..]) |*inst| {
-                    if (inst.kind == metal.Kind.quad or inst.kind == metal.Kind.text or inst.kind == metal.Kind.vector_text or inst.kind == metal.Kind.image) {
+                    if (inst.kind == metal.Kind.quad or metal.isText(inst.kind) or inst.kind == metal.Kind.image) {
                         inst.vel = .{ vx * 0.5, vy * 0.5, inst.vel[2], inst.vel[3] };
                     }
                 }
@@ -369,7 +372,8 @@ fn scaleItems(items: []metal.Instance, box: types.Rect, s: f32, anchor: types.Po
             @max(outer[0], ax + (i.clip[0] - ax) * s), @max(outer[1], ay + (i.clip[1] - ay) * s),
             @min(outer[2], ax + (i.clip[2] - ax) * s), @min(outer[3], ay + (i.clip[3] - ay) * s),
         };
-        if (i.kind == metal.Kind.text or i.kind == metal.Kind.vector_text) {
+        if (metal.isText(i.kind)) {
+            // A glyph's is where its line fades out, not a corner.
             if (i.border_width > 0) i.radius = ax + (i.radius - ax) * s;
         } else {
             i.radius *= s;
@@ -392,7 +396,7 @@ fn paintText(c: *Context, out: *std.ArrayList(metal.Instance), index: u32, n: *c
     if (t.style.wrap) {
         for (t.lines, 0..) |l, i| {
             const y = inner.y + lh * @as(f32, @floatFromInt(i));
-            textRun(c, out, t, l.start, l.end, inner.x, y, f, lh, clip4, opacity, sel, inner_right, moving, vec);
+            textRunLimit(c, out, t, l.start, l.end, inner.x, y, f, lh, clip4, opacity, sel, null, inner_right, moving, inner.w, vec);
         }
     } else if (t.style.truncate != .none) {
         truncated(c, out, t, inner, inner_right, f, lh, clip4, opacity, sel, moving, vec);
@@ -429,7 +433,7 @@ fn truncated(c: *Context, out: *std.ArrayList(metal.Instance), t: *const ctx_mod
     if (lay.width <= inner.w + 0.5) return textRun(c, out, t, 0, t.str.len, inner.x, inner.y, f, lh, clip4, opacity, sel, inner_right, moving, use_vector);
     if (t.style.truncate == .fade) {
         const limit: Limit = .{ .end = inner.x + inner.w, .fade = @min(t.style.fade_width, inner.w / 2) };
-        return textRunLimit(c, out, t, 0, t.str.len, inner.x, inner.y, f, lh, clip4, opacity, sel, limit, inner_right, moving, use_vector);
+        return textRunLimit(c, out, t, 0, t.str.len, inner.x, inner.y, f, lh, clip4, opacity, sel, limit, inner_right, moving, null, use_vector);
     }
     const ellipsis = "\u{2026}";
     const room = inner.w - c.text.width(ellipsis, t.style);
@@ -445,11 +449,11 @@ fn truncated(c: *Context, out: *std.ArrayList(metal.Instance), t: *const ctx_mod
     while (cut > 0 and t.str[cut - 1] == ' ') cut -= 1;
     if (cut > 0) cut_x = c.text.layout(t.str[0..cut], t.style).width;
     const limit: Limit = .{ .end = inner.x + inner.w };
-    if (cut > 0) textRunLimit(c, out, t, 0, cut, inner.x, inner.y, f, lh, clip4, opacity, sel, limit, inner_right, moving, use_vector);
+    if (cut > 0) textRunLimit(c, out, t, 0, cut, inner.x, inner.y, f, lh, clip4, opacity, sel, limit, inner_right, moving, null, use_vector);
     var dots = t.*;
     dots.str = ellipsis;
     dots.spans = &.{};
-    textRunLimit(c, out, &dots, 0, ellipsis.len, inner.x + cut_x, inner.y, f, lh, clip4, opacity, null, limit, inner_right, moving, use_vector);
+    textRunLimit(c, out, &dots, 0, ellipsis.len, inner.x + cut_x, inner.y, f, lh, clip4, opacity, null, limit, inner_right, moving, null, use_vector);
 }
 
 /// Draws bytes [start, end) of `t`, each glyph in its span's color.
@@ -458,14 +462,14 @@ fn truncated(c: *Context, out: *std.ArrayList(metal.Instance), t: *const ctx_mod
 const Sel = struct { id: u64, index: u32, x0: f32, x1: f32 };
 
 fn textRun(c: *Context, out: *std.ArrayList(metal.Instance), t: *const ctx_mod.Content.Text, start: usize, end: usize, x: f32, y: f32, f: text_mod.Font, lh: f32, clip4: [4]f32, opacity: f32, sel: ?Sel, inner_right: f32, moving: bool, use_vector: bool) void {
-    textRunLimit(c, out, t, start, end, x, y, f, lh, clip4, opacity, sel, null, inner_right, moving, use_vector);
+    textRunLimit(c, out, t, start, end, x, y, f, lh, clip4, opacity, sel, null, inner_right, moving, null, use_vector);
 }
 
-fn textRunLimit(c: *Context, out: *std.ArrayList(metal.Instance), t: *const ctx_mod.Content.Text, start: usize, end: usize, x: f32, y: f32, f: text_mod.Font, lh: f32, clip4: [4]f32, opacity: f32, sel: ?Sel, limit: ?Limit, inner_right: f32, moving: bool, use_vector: bool) void {
+fn textRunLimit(c: *Context, out: *std.ArrayList(metal.Instance), t: *const ctx_mod.Content.Text, start: usize, end: usize, origin_x: f32, y: f32, f: text_mod.Font, lh: f32, clip4: [4]f32, opacity: f32, sel: ?Sel, limit: ?Limit, inner_right: f32, moving: bool, wrap_width: ?f32, use_vector: bool) void {
     const style = t.style;
     // Cull lines wholly above or below the clip before shaping them; a
     // selectable one still counts for where the pointer is.
-    if (y > clip4[3] or y + lh < clip4[1] or x > clip4[2]) {
+    if (y > clip4[3] or y + lh < clip4[1] or origin_x > clip4[2]) {
         if (sel) |s| if (y + lh <= c.input.mouse.y) {
             c.selection.below = .{ .id = s.id, .at = end };
             const count: u32 = @intCast(c.selection.next_order.count());
@@ -473,10 +477,17 @@ fn textRunLimit(c: *Context, out: *std.ArrayList(metal.Instance), t: *const ctx_
                 g.value_ptr.* = count;
             };
         };
-        if (y > clip4[3] + skirt or y + lh < clip4[1] - skirt or x > clip4[2]) return;
+        if (y > clip4[3] + skirt or y + lh < clip4[1] - skirt or origin_x > clip4[2]) return;
     }
     const styled = t.spans.len > 0 and rich.styled(t.spans);
     const lay = t.cut_lay orelse if (styled) rich.layout(c.text, t.str[start..end], style, t.spans, start) else c.text.layout(t.str[start..end], style);
+    // The paint layout can differ from the paragraph advances used to wrap it.
+    const space = if (wrap_width) |w| @max(0, w - lay.width) else 0;
+    const x = origin_x + switch (style.text_align) {
+        .start => 0,
+        .center => space / 2,
+        .end => space,
+    };
     if (lay.glyphs.len == 0 or x + lay.width < clip4[0]) return;
     const scale = c.scale;
     // The line's extra height (its leading) goes half above, half below.
@@ -489,14 +500,15 @@ fn textRunLimit(c: *Context, out: *std.ArrayList(metal.Instance), t: *const ctx_
     const base = metal.color4(t.color.alpha(opacity));
     if (sel) |s| if (y <= clip4[3] and y + lh >= clip4[1]) @import("selection.zig").line(c, out, s.id, s.index, t.str, start, end, lay, x, y, lh, s.x0, s.x1, clip4);
     if (t.spans.len > 0) @import("paint_decor.zig").decorations(c, out, t, lay, start, end, x, .{ .top = y, .h = lh, .baseline = baseline }, f, clip4, opacity);
-    if (use_vector) return paint_slug.emitVectorText(c, out, t, lay, start, x, raw_baseline, base, clip4, opacity, limit, inner_right);
+    out.ensureUnusedCapacity(c.gpa, lay.glyphs.len) catch {};
+    if (use_vector) return paint_slug.emitVectorText(c, out, t, lay, start, end, x, raw_baseline, base, clip4, opacity, limit, inner_right);
     var span_i: usize = 0;
     for (lay.glyphs) |g| {
         const gx = x + g.x;
         if (gx > clip4[2]) break;
         if (limit) |l| if (gx >= l.end) break;
         const resolved = paint_slug.resolveGlyphColor(t, &span_i, start + g.index, gx, base, opacity, inner_right) orelse continue;
-        paint_slug.emitBitmapGlyph(c, out, g, x, baseline, resolved.color, resolved.tone, clip4, limit);
+        paint_slug.emitBitmapGlyph(c, out, t, t.str[start..end], g, x, baseline, resolved.color, resolved.tone, clip4, limit);
     }
 }
 

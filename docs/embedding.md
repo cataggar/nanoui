@@ -199,7 +199,8 @@ When `clip_round != 0`, the clip box (`clip`) has rounded corners (`gpu.clipCorn
 | `layer_end` | `10` | **Barrier**: Matches `layer_begin` (`gpu.groupEnd`). `color[3]` = group opacity; `border_color` = `[top_y, bottom_y, top_fade_pt, bottom_fade_pt]`. Rewritten to `layer_composite` (`11`) when compositing the group texture. |
 | `layer_composite` | `11` | Composites the premultiplied offscreen layer texture at `pos.xy` multiplied by `color[3] * scroll_fade * clip_cover * pulse_alpha`. |
 | `hole` | `12` | Rounded box (`rect`, `radius`) drawn with `BlendMode.punch_out_hole` (`src * 0 + dst * (1 - src.a)`), cutting transparent alpha through the UI target. |
-| `vector_text` | `13` | Analytic Slug vector glyph (`TextStyle.vector` or `Context.auto_vector_text` under geometric transforms). `border_color.xy` packs the 32-bit word offset `blob = uint(border_color.x) + uint(border_color.y) * 65536` into `out.vector_glyphs.words`; `uv = [u0, v0, u1, v1]` holds em-space (`+Y` up) quad corners interpolated across the quad; `color` is straight sRGB ink. When `border_width > 0`, horizontal truncation fades alpha by `clamp((radius - world.x) / border_width, 0, 1)`. Batched inside normal `.draw` runs (no pass barrier). |
+| `color_text` | `13` | Premultiplied color glyph (emoji) sampled from `image_atlas` over `uv = [u0, v0, u1, v1]`; opacity is `color[3]`. When `border_width > 0`, horizontal truncation fades alpha as for `text`. Emitted only where CoreText shapes the text (macOS, iOS); characters the browser draws are `image`. |
+| `vector_text` | `14` | Analytic Slug vector glyph (`TextStyle.vector` or `Context.auto_vector_text` under geometric transforms). `border_color.xy` packs the 32-bit word offset `blob = uint(border_color.x) + uint(border_color.y) * 65536` into `out.vector_glyphs.words`; `uv = [u0, v0, u1, v1]` holds em-space (`+Y` up) quad corners interpolated across the quad; `color` is straight sRGB ink. When `border_width > 0`, horizontal truncation fades alpha by `clamp((radius - world.x) / border_width, 0, 1)`. Batched inside normal `.draw` runs (no pass barrier). |
 
 ---
 
@@ -273,7 +274,7 @@ word table:
   word table (`words: []const u32`, `width = 1024`, `height` rows, `used_words`,
   `generation`) addressed linearly as `(word_idx & 1023, word_idx >> 10)` using
   nearest/integer texel fetches (`texelFetch` / `read` / `Load`). Word `0` is a
-  zero sentinel; each `Kind.vector_text` (`13`) glyph header begins at `blob`
+  zero sentinel; each `Kind.vector_text` (`14`) glyph header begins at `blob`
   with 9 `u32` words (`min_x`, `min_y`, `scale_x`, `scale_y` as `f32` bits,
   `h_bands | (v_bands << 8)`, `total_curves | (flags << 16)`, `h_dir_off`,
   `v_dir_off`, `pts_off`), followed by `(count, list_off)` band directories,
@@ -368,8 +369,10 @@ rendering), `ui.embed.pass` consumes `FrameOutput` directly into caller-owned
 targets without creating windows or swapchains:
 
 - **`ui.embed.pass.Cpu`** *(always available, including `-Dbackend=none`)*:
-  draws `FrameOutput` (full frame or pixel damage rect via `raster.damage`) into
-  caller-owned premultiplied BGRA `gpu.Pixels`.
+  draws `FrameOutput` (full frame or pixel damage rect via `damage`) into
+  caller-owned premultiplied BGRA `gpu.Pixels`. Use `damageAt` with both frames'
+  `FrameOutput.time` when the view has `Style.spin` or `Style.pulse`: the clock
+  moves those, so their instances can be equal while their pixels are not.
 - **`ui.embed.pass.Metal`** *(`-Dbackend=metal` or macOS/iOS `auto`)*:
   `CAMetalLayer`-free encoder initialized on an existing or default `MTLDevice`;
   syncs `FrameOutput`'s `R8` glyph and `BGRA8` image atlases and encodes passes

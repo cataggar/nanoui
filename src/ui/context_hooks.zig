@@ -28,11 +28,38 @@ pub fn focusCycle(c: *Context, reverse: bool) void {
     } else {
         c.focus = if (reverse) ids[ids.len - 1] else ids[0];
     }
+    c.focus_indicated = true;
     c.input.key = null;
     c.input.ops = &.{};
     c.focus_select_all = true;
     c.caret_moved_at = c.time;
     c.changed = true;
+}
+
+/// The id of the box with the keyboard, or 0.
+pub fn focusedId(c: *const Context) u64 {
+    return c.focus;
+}
+
+/// Gives the keyboard to the box with `id`, or to none with 0, as a click
+/// would: the focus ring shows as it did (`focus_indicated` is left as it
+/// is). A box not built this frame doesn't keep it. The key or text that
+/// led to it is spent, as in `focusCycle`: the box doesn't take it too.
+pub fn focusId(c: *Context, id: u64) void {
+    if (c.focus == id) return;
+    c.focus = id;
+    c.input.key = null;
+    c.input.chars = "";
+    c.input.ops = &.{};
+    c.focus_select_all = false;
+    c.caret_moved_at = c.time;
+    c.changed = true;
+}
+
+/// Whether the box with `id` was a Tab stop in the last frame: to give
+/// the keyboard back to it, if it is still there.
+pub fn wasFocusable(c: *const Context, id: u64) bool {
+    return id != 0 and std.mem.indexOfScalar(u64, c.last_focusable_ids.items, id) != null;
 }
 
 pub fn startDrag(c: *Context, index: u32, text: []const u8) void {
@@ -91,7 +118,8 @@ pub fn dropAt(c: *Context, index: u32) ?input.Drop {
 }
 
 /// Whether this press moves the window: a single click on a box with
-/// `window_drag` (a second one comes to it as a double click).
+/// `window_drag` (a second one comes to it as a double click, except in a
+/// title bar the app draws on Windows and GTK, where it zooms the window).
 pub fn startsWindowDrag(c: *const Context) bool {
     if (c.input.click_count != 1 or c.hot_index >= c.nodes.items.len) return false;
     const n = c.nodes.items[c.hot_index];
@@ -152,6 +180,13 @@ pub fn a11yStep(c: *Context, id: u64, dir: i8) void {
 /// VoiceOver activated box `id`: the next frame's `interact` of it clicks.
 pub fn a11yPress(c: *Context, id: u64) void {
     c.input.a11y_press = id;
+}
+
+/// An assistive client asked to scroll bytes `range` of box `id`'s text
+/// into view at `edge`: the next frame's text area or multiline field with
+/// that id scrolls its lines so.
+pub fn a11yRevealText(c: *Context, id: u64, range: @import("text_services.zig").ByteRange, edge: @FieldType(input.TextReveal, "edge")) void {
+    c.input.a11y_reveal = .{ .id = id, .range = range, .edge = edge };
 }
 
 pub fn addStageHole(c: *Context, r: types.Rect) void {
@@ -235,7 +270,7 @@ pub fn forgetStale(c: *Context) void {
         }
     }
     for (stale[0..n]) |k| _ = c.anims.remove(k);
-    c.motion_store.forget(c.frame, 120);
+    c.motion_store.forget(c.gpa, c.frame, 120);
     n = 0;
     var mit = c.memory.iterator();
     while (mit.next()) |e| {
@@ -249,8 +284,8 @@ pub fn forgetStale(c: *Context) void {
 }
 
 /// `focusable`: Tab reaches the box, and while it has the focus Return or
-/// Space clicks it and `Context.focus_ring` is drawn round it; `text`: a
-/// text field, which takes those keys itself.
+/// Space clicks it. `Context.focus_ring` indicates visible focus.
+/// `text` fields handle activation and focus decoration themselves.
 pub const InteractOptions = struct { focusable: bool = false, text: bool = false };
 
 pub fn interact(c: *Context, index: u32, opts: InteractOptions) ctx_mod.Interaction {
@@ -268,13 +303,10 @@ pub fn interact(c: *Context, index: u32, opts: InteractOptions) ctx_mod.Interact
 pub fn interactImpl(c: *Context, index: u32, opts: InteractOptions) ctx_mod.Interaction {
     const n = c.node(index);
     n.interactive = true;
+    if (opts.text) n.text_input = true;
     const id = n.id;
     if (opts.focusable) c.focusable_ids.append(c.gpa, id) catch {};
     const key_press = opts.focusable and !opts.text and c.focus == id and keyActivate(c);
-    if (opts.focusable and !opts.text and c.focus == id) if (c.focus_ring) |ring| {
-        n.style.border = ring.color;
-        n.style.border_width = ring.width;
-    };
     const rect = c.rects.get(id);
     const top = c.hot == id;
     const hovered = top or std.mem.indexOfScalar(u64, c.hot_path.items, id) != null;
@@ -291,8 +323,13 @@ pub fn interactImpl(c: *Context, index: u32, opts: InteractOptions) ctx_mod.Inte
     const released = c.input.released and c.active == id and top and !c.selection.moved;
     // VoiceOver's activation: a click on this box, not on what is under the pointer.
     const a11y_press = id != 0 and c.input.a11y_press == id;
-    if (a11y_press and opts.focusable) c.focus = id;
-    const clicked = (released and c.input.button == .left and !(ctrl_secondary and c.input.ctrl)) or a11y_press or key_press;
+    const focus_visible = opts.focusable and c.focus == id and c.focus_indicated;
+    if (focus_visible and !opts.text) if (c.focus_ring) |ring| {
+        n.style.border = ring.color;
+        n.style.border_width = ring.width;
+    };
+    const pointer_click = released and c.input.button == .left and !(ctrl_secondary and c.input.ctrl);
+    const clicked = pointer_click or a11y_press or key_press;
     if (top and c.hand_cursor) c.cursor_hand = true;
     return .{
         .id = id,
@@ -300,12 +337,13 @@ pub fn interactImpl(c: *Context, index: u32, opts: InteractOptions) ctx_mod.Inte
         .hovered = hovered,
         .pressed = c.active == id and c.input.down and c.input.button == .left and !(ctrl_secondary and c.input.ctrl),
         .clicked = clicked,
-        .double_clicked = clicked and c.input.click_count >= 2,
+        .double_clicked = pointer_click and c.input.click_count >= 2,
         .right_pressed = right_press,
         .right_clicked = right_press,
         .middle_clicked = released and c.input.button == .middle,
         .secondary_clicked = hovered and c.input.secondary,
         .focused = c.focus == id,
+        .focus_visible = focus_visible,
         .a11y_step = if (c.input.a11y_step) |s| (if (s.id == id) s.dir else 0) else 0,
     };
 }
@@ -314,9 +352,7 @@ pub fn interactImpl(c: *Context, index: u32, opts: InteractOptions) ctx_mod.Inte
 /// offered first: taken, it goes no further.
 fn keyActivate(c: *Context) bool {
     if (c.input.shortcut) |s| if (!s.cmd and !s.ctrl and !s.alt and (s.key == ctx_mod.Shortcut.enter or s.key == ' ')) {
-        c.input.shortcut = null;
-        c.shortcut_taken = true;
-        c.changed = true;
+        takeShortcut(c);
         return true;
     };
     if (c.input.cmd or c.input.ctrl or c.input.alt) return false;
@@ -332,11 +368,20 @@ fn keyActivate(c: *Context) bool {
 pub fn shortcut(c: *Context, want_in: ctx_mod.Shortcut) bool {
     const want = want_in.native();
     const s = (c.input.shortcut orelse return false).native();
-    if (s.key != want.key or s.cmd != want.cmd or s.ctrl != want.ctrl or s.alt != want.alt or s.shift != want.shift) return false;
+    if ((s.key != want.key and (s.digit == 0 or s.digit != want.key)) or s.cmd != want.cmd or s.ctrl != want.ctrl or s.alt != want.alt or s.shift != want.shift) return false;
+    takeShortcut(c);
+    return true;
+}
+
+/// The combination offered is taken, and goes no further. Nor does its key,
+/// which the web sends in the same frame: a field that the shortcut gives
+/// the focus must not read it.
+fn takeShortcut(c: *Context) void {
+    c.input.shortcut = null;
+    c.input.key = null;
+    c.input.chars = "";
     c.shortcut_taken = true;
     c.changed = true;
-    c.input.shortcut = null;
-    return true;
 }
 
 pub fn state(c: *Context, comptime T: type, key: []const u8) *T {
@@ -374,7 +419,9 @@ pub fn animateImpl(c: *Context, id: u64, salt: u32, target: f32, speed: f32) f32
     h.update(std.mem.asBytes(&salt));
     const key = h.final();
     const gop = c.anims.getOrPut(c.gpa, key) catch return target;
-    if (!gop.found_existing) {
+    // Under Reduce Motion the value is its target at once, kept so a
+    // later frame starts there.
+    if (!gop.found_existing or c.reduced_motion or c.reduce_motion) {
         gop.value_ptr.* = .{ .value = target, .frame = c.frame };
         return target;
     }
@@ -404,31 +451,118 @@ pub fn requestClose(c: *Context) void {
     c.changed = true;
 }
 
-/// Asks for another frame as soon as the display can show it: for
-/// views that animate from `time` every frame.
-pub fn animationFrame(c: *Context) void {
+/// Starts building a frame: the root fills the window.
+pub fn begin(c: *Context) void {
+    c.noteModality();
+    c.tooltip = .{};
+    c.overlay.beginPass();
+    c.input.beginKeys();
+    if (c.frame == 0 and c.nodes.capacity == 0) warmMaps(c);
+    // Tab moves the focus on, unless a text field has it (it takes Tab).
+    if (c.input.key == .tab and (c.focus == 0 or !c.focus_is_text) and c.last_focusable_ids.items.len > 0) {
+        focusCycle(c, c.input.shift);
+        c.input.key = null;
+    }
+    // Assistive activation targets a control from the previous tree.
+    // Set focus before any control reads it or draws its indicator.
+    if (c.input.a11y_press != 0 and
+        std.mem.indexOfScalar(u64, c.last_focusable_ids.items, c.input.a11y_press) != null)
+        c.focus = c.input.a11y_press;
+    @import("scroll.zig").updateScrollbarDrag(c);
+    _ = c.arena.reset(.retain_capacity);
+    c.textures.clearRetainingCapacity();
+    c.gradients.clearRetainingCapacity();
+    c.nodes.clearRetainingCapacity();
+    c.stack.clearRetainingCapacity();
+    c.next_hits.clearRetainingCapacity();
+    c.a11y_items.clearRetainingCapacity();
+    c.access.documents = &.{};
+    c.focusable_ids.clearRetainingCapacity();
+    c.stage_count = 0;
+    c.cursor_hand = false;
+    c.cursor_text = false;
+    c.cursor = null;
+    c.traffic_lights = null;
+    c.title_bar_insets = .{};
+    c.focused_text = null;
+    @import("undo_offer.zig").beginFrame(c);
+    c.focused_multiline = false;
+    c.focused_password = false;
+    c.wants_wheel = false;
+    c.wants_moves = false;
+    c.retain.virtual_list = false;
+    c.scroll_cap.clearRetainingCapacity();
+    c.helps.clearRetainingCapacity();
+    c.drop_targets.clearRetainingCapacity();
+    c.building = true;
+    c.nodes.append(c.gpa, .{
+        .id = 0x9e3779b97f4a7c15,
+        .style = .{ .width = .{ .px = c.size.w }, .height = .{ .px = c.size.h } },
+    }) catch @panic("OOM");
+    c.stack.append(c.gpa, 0) catch @panic("OOM");
+}
+
+/// A frame whose interactions changed state is built again, the input's
+/// edges spent. `close_request` is not an edge: a one-shot ask survives.
+pub fn rebuild(c: *Context) void {
+    c.input.clearEdges();
+    c.undo_op = .none;
+    c.paste_op = false;
+    c.changed = false;
+    begin(c);
+}
+
+pub fn finish(c: *Context) void {
+    c.building = false;
+    @import("undo_offer.zig").finishFrame(c);
+    if (c.focused_text) |f| c.focused_password = @import("text_services.zig").isPassword(f, c.focused_password);
+    @import("access_document.zig").seal(c);
+    if (c.focus != 0 and std.mem.indexOfScalar(u64, c.focusable_ids.items, c.focus) == null) c.focus = 0;
+    c.focus_is_text = c.focus != 0 and c.focused_text != null;
+    std.mem.swap(std.ArrayList(u64), &c.last_focusable_ids, &c.focusable_ids);
+    if (c.right_press) {
+        c.input.down = false;
+        c.right_press = false;
+    }
+    c.input.clearEdges();
+    c.undo_op = .none;
+    c.paste_op = false;
+    c.changed = false;
+    if (!c.input.down) c.active = 0;
+    c.focus_select_all = false;
+    c.frame += 1;
+    // Forget animations of widgets gone for a while.
+    if (c.frame % 120 == 0) forgetStale(c);
+    c.motion.prune(c.frame);
+    if (@hasField(@TypeOf(c.text.images), "wants_frame") and c.text.images.wants_frame) animationFrame(c);
+}
+
+/// Asks for another frame as soon as the display can show it: for views that
+/// animate from `time` every frame.
+pub noinline fn animationFrame(c: *Context) void {
+    if (c.wake_trace) |trace| trace.note(@returnAddress(), .animation, 0);
     c.animating = true;
 }
 
-/// This frame only slid a clip (a sidebar seam). The next display-link
-/// tick may translate the last scene by `dx` instead of rebuilding.
+/// Was meant to let the next frame slide a clip (a sidebar seam) over the
+/// last scene, but nothing ever read what it recorded: the next frame is
+/// built again, as after `animationFrame`. Kept for apps that call it.
 pub fn clipShift(c: *Context, slot: f32, dx: f32) void {
-    c.retain.clip_shift = true;
-    c.retain.clip_slot = slot;
-    c.retain.clip_dx = dx;
-    c.animating = true;
+    _ = slot;
+    _ = dx;
+    animationFrame(c);
 }
 
-/// From any thread (a decoder's, a worker's): a frame is wanted, drawn
-/// at the display's next refresh. Lock-free; many asks before it runs
-/// are one frame. Not after the window has closed.
+/// From any thread (a decoder's, a worker's): a frame is wanted, drawn at the
+/// display's next refresh. Lock-free; many asks before it runs are one frame.
+/// Not after the window has closed.
 pub fn requestFrameFromAnyThread(c: *const Context) void {
     if (c.waker) |w| w.wake(w.ctx);
 }
 
-/// Asks for another frame within `seconds`: for what changes now and
-/// then (a spinner's step, a clock's second), without drawing every
-/// refresh in between.
-pub fn frameIn(c: *Context, seconds: f32) void {
+/// Asks for another frame within `seconds`: for what changes now and then (a
+/// spinner's step, a clock's second), without drawing every refresh between.
+pub noinline fn frameIn(c: *Context, seconds: f32) void {
+    if (c.wake_trace) |trace| trace.note(@returnAddress(), .timer, seconds);
     c.frame_in = if (c.frame_in) |f| @min(f, seconds) else seconds;
 }

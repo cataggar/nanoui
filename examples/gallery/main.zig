@@ -46,6 +46,10 @@ pub const Gallery = struct {
     filter: ui.TextBuffer = .{},
     items: [64]Item = undefined,
     count: usize = 0,
+    /// The task last removed and where it was, for Edit ▸ Undo Remove Task;
+    /// where it went back, for Redo.
+    removed: ?struct { item: Item, at: usize } = null,
+    restored_at: ?usize = null,
     /// The rows of the List page that match `filter`, as indices into the
     /// 100 000. Rebuilt only when the filter text changes: it used to be built
     /// every frame, which is 100 000 `print` allocations and appends per frame,
@@ -185,7 +189,7 @@ pub const Gallery = struct {
         if (g.page == catalog.colors) return g.foundations.colors(c);
         if (g.page == catalog.icons) return g.foundations.icons(c, if (phone.compact(c)) 0 else sidebar.width);
         if (g.page == catalog.grid) return g.grid_demo.view(c);
-        if (catalog.component(g.page)) |comp| return @import("components.zig").view(&g.components, c, comp);
+        if (catalog.component(g.page)) |comp| return @import("components.zig").view(&g.components, c, comp, g.window);
         ui.scroll(c, .{ .grow = 1, .width = .fill, .height = .fill, .padding = .all(if (phone.compact(c)) 24 else 28), .gap = 20 });
         defer ui.end(c);
         switch (g.page) {
@@ -287,8 +291,9 @@ pub const Gallery = struct {
             for (notes) |ch| if (ch == '\n') {
                 newlines += 1;
             };
-            ui.textf(c, .{ .color = c.theme.muted }, "{d} characters, {d} line{s}.", .{
+            ui.textf(c, .{ .color = c.theme.muted }, "{d} UTF-8 byte{s}, {d} line{s}.", .{
                 notes.len,
+                if (notes.len == 1) "" else "s",
                 newlines + 1,
                 if (newlines == 0) "" else "s",
             });
@@ -364,11 +369,36 @@ pub const Gallery = struct {
             if (it.done) ui.badge(c, "done", c.theme.success);
             if (ui.button(c, "Remove", .{ .variant = .ghost, .size = 12 }).clicked) remove = i;
         }
-        if (remove) |i| {
-            std.mem.copyForwards(Item, g.items[i .. g.count - 1], g.items[i + 1 .. g.count]);
-            g.count -= 1;
+        if (remove) |i| g.removeTask(i);
+        // Edit ▸ Undo Remove Task, ⌘Z: the field above takes it while focused.
+        c.offerUndo(.{
+            .undo = if (g.removed != null) "Remove Task" else null,
+            .redo = if (g.restored_at != null) "Remove Task" else null,
+        });
+        if (c.shortcut(ui.undoShortcut(.undo))) g.restoreTask();
+        if (c.shortcut(ui.undoShortcut(.redo))) {
+            if (g.restored_at) |at| g.removeTask(at);
         }
         if (g.count == 0) ui.text(c, "Nothing to do.", .{ .color = c.theme.muted });
+    }
+
+    fn removeTask(g: *Gallery, i: usize) void {
+        if (i >= g.count) return;
+        g.removed = .{ .item = g.items[i], .at = i };
+        g.restored_at = null;
+        std.mem.copyForwards(Item, g.items[i .. g.count - 1], g.items[i + 1 .. g.count]);
+        g.count -= 1;
+    }
+
+    fn restoreTask(g: *Gallery) void {
+        const r = g.removed orelse return;
+        if (g.count == g.items.len) return;
+        const at = @min(r.at, g.count);
+        std.mem.copyBackwards(Item, g.items[at + 1 .. g.count + 1], g.items[at..g.count]);
+        g.items[at] = r.item;
+        g.count += 1;
+        g.removed = null;
+        g.restored_at = at;
     }
 
     /// Rebuilds `matches` only when the filter text is not the one they were
@@ -441,6 +471,14 @@ pub const Gallery = struct {
 };
 
 var web_gallery: ?*Gallery = null;
+/// State read by the browser acceptance fixture.
+export fn gallery_palette_query_bytes() i32 {
+    if (web_gallery) |g| {
+        if (g.palette.open) return @intCast(g.palette.query.text().len);
+    }
+    return -1;
+}
+
 export fn gallery_page(index: u32) void {
     if (comptime web) {
         if (web_gallery) |g| {
@@ -492,9 +530,17 @@ pub fn main(init: std.process.Init) !void {
         .title = "Gallery",
         .width = 1040,
         .height = 700,
-        .min_width = 600,
+        // Below the phone's breakpoint (`phone.compact`: `size.w < 600`), so
+        // the narrow layout is reachable — a minimum at the breakpoint itself
+        // would pin the window at the widest "compact" width and never let the
+        // layout switch.
+        .min_width = 420,
         .min_height = 400,
         .title_bar = .hidden,
+        // Windows chooses DirectComposition at creation. The other desktop
+        // hosts can turn on a material later, starting with an ordinary window.
+        .backdrop = g.windows.host_backdrop,
+        .backdrop_tint = .{ .opacity = g.windows.host_cover },
         .content = .{ .view = .init(&g, Gallery.view) },
     });
     g.window = win;

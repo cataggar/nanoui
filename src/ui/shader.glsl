@@ -429,7 +429,7 @@ void main() {
     vec2 slug_duv_dx = dFdx(v_uv);
     vec2 slug_duv_dy = dFdy(v_uv);
     float clip_cover = clip_coverage();
-    if (i_misc.z == 13.0) {
+    if (i_misc.z == 14.0) {
         uint blob = uint(i_border_color.x + 0.5) | (uint(i_border_color.y + 0.5) << 16u);
         vec2 ems_per_pixel = vec2(length(vec2(slug_duv_dx.x, slug_duv_dy.x)), length(vec2(slug_duv_dx.y, slug_duv_dy.y)));
         float a = slug_coverage(blob, v_uv, ems_per_pixel) * i_color.a;

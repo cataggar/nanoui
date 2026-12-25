@@ -46,12 +46,27 @@ pub const Options = struct {
     dark: bool = false,
     /// Colors of its own, as a window's `theme` option gives.
     theme: ?Theme = null,
+    /// Draw and shape with these, kept from one Tester to the next, rather
+    /// than a renderer and text system of its own. Null: the process's own
+    /// when nanoui is built with `-Dtester-shares-caches` (tests only) and no
+    /// other Tester has it, else its own.
+    shared: ?*Shared = null,
 };
+
+pub const Shared = @import("tester_shared.zig").Shared;
+
+/// Whether a Tester given no `shared` borrows the process's own.
+const share_by_default = @import("builtin").is_test and @hasDecl(@import("build_options"), "tester_shares_caches") and @import("build_options").tester_shares_caches;
 
 pub const Tester = struct {
     gpa: std.mem.Allocator,
-    renderer: metal.Renderer,
-    text: text.TextSystem,
+    renderer: *metal.Renderer,
+    text: *text.TextSystem,
+    /// Whose renderer and text system these are: lent, or (`owned`) made
+    /// for it alone. On the heap either way, so a copy of the Tester still
+    /// points at them.
+    shared: *Shared,
+    owned: bool,
     ctx: Context,
     view: View,
     size: types.Size,
@@ -96,12 +111,25 @@ pub const Tester = struct {
     }
 
     pub fn initImpl(t: *Tester, gpa: std.mem.Allocator, view: View, opts: Options) !void {
-        var renderer: metal.Renderer = if (portable) {} else try metal.Renderer.init();
-        errdefer if (!portable) renderer.deinit();
+        const lent: ?*Shared = opts.shared orelse if (share_by_default) try Shared.process() else null;
+        // A second Tester open at once makes its own.
+        const shared = if (lent) |sh| sh else own: {
+            const sh = try gpa.create(Shared);
+            errdefer gpa.destroy(sh);
+            try sh.init(gpa);
+            break :own sh;
+        };
+        errdefer if (lent == null) {
+            shared.deinit();
+            gpa.destroy(shared);
+        };
+        if (lent) |sh| try sh.lend();
         t.* = .{
             .gpa = gpa,
-            .renderer = renderer,
-            .text = if (portable) .initOptions(gpa, .{ .scan_system_fonts = @import("builtin").os.tag != .freestanding }) else .init(gpa, renderer.device),
+            .renderer = &shared.renderer,
+            .text = &shared.text,
+            .shared = shared,
+            .owned = lent == null,
             .ctx = undefined,
             .view = view,
             .size = .{ .w = opts.width, .h = opts.height },
@@ -109,7 +137,7 @@ pub const Tester = struct {
             .theme = opts.theme orelse if (opts.dark) Theme.dark_theme else Theme.light,
         };
         t.text.setScale(opts.scale);
-        t.ctx = .init(gpa, &t.text);
+        t.ctx = .init(gpa, t.text);
         t.ctx.clipboard = .{ .ctx = t, .write = clipWrite };
         t.ctx.waker = .{ .ctx = t, .wake = wakeFrom };
         t.frame();
@@ -148,8 +176,10 @@ pub const Tester = struct {
         t.clipboard.deinit(t.gpa);
         t.instances.deinit(t.gpa);
         t.ctx.deinit();
-        t.text.deinit();
-        if (!portable) t.renderer.deinit();
+        if (t.owned) {
+            t.shared.deinit();
+            t.gpa.destroy(t.shared);
+        } else t.shared.giveBack();
     }
 
     pub fn frame(t: *Tester) void {
@@ -165,7 +195,7 @@ pub const Tester = struct {
     pub fn frameImpl(t: *Tester) void {
         t.ctx.display_info = t.display_info;
         t.ctx.surface_colour = t.surface_colour;
-        _ = frame_mod.run(&t.ctx, t.view, &t.text, &t.instances, t.size, t.scale, t.theme, t.dt, t.time);
+        _ = frame_mod.run(&t.ctx, t.view, t.text, &t.instances, t.size, t.scale, t.theme, t.dt, t.time);
         // The simulated clock is the real one here: a view reads its rate off it.
         t.ctx.frame_time = t.dt;
         t.time += t.dt;
@@ -286,6 +316,21 @@ pub const Tester = struct {
         t.frame();
         t.ctx.input.shortcut = null;
         return t.ctx.shortcut_taken;
+    }
+
+    /// Chooses the Edit menu's Undo or Redo, as the Mac's `undo:` and
+    /// `redo:` do (`undo_offer.route`): the focused text field's step, or
+    /// the key combination offered to the view. True if something took it:
+    /// the view, or the field's history moving.
+    pub fn chooseUndo(t: *Tester, step: @import("undo_offer.zig").UndoStep) bool {
+        const undo_offer = @import("undo_offer.zig");
+        const field: ?u64 = if (t.ctx.focused_text) |f| f.id else null;
+        if (undo_offer.route(&t.ctx, field) == .view) return t.shortcut(undo_offer.undoShortcut(step));
+        const before = if (t.ctx.edits.get(field.?)) |e| e.undo.at else null;
+        t.ctx.undo_op = if (step == .undo) .undo else .redo;
+        t.frame();
+        const after = if (t.ctx.edits.get(field.?)) |e| e.undo.at else null;
+        return before != null and after != null and before.? != after.?;
     }
 
     pub fn key(t: *Tester, k: ctx_mod.Key) void {
@@ -438,6 +483,7 @@ pub const Tester = struct {
         if (!portable) t.renderer.syncSlug(&t.text.slug);
         if (!portable) t.renderer.textures = t.ctx.textures.items;
         if (!portable) t.renderer.gradients = t.ctx.gradients.items;
+        if (!portable) t.renderer.time = @floatCast(t.ctx.time);
         if (!portable) return t.renderer.drawOffscreen(gpa, t.instances.items, t.text.texture(), t.size, t.scale, t.ctx.theme.background);
         const w: usize = @intFromFloat(@max(1, @round(t.size.w * t.scale)));
         const h: usize = @intFromFloat(@max(1, @round(t.size.h * t.scale)));
@@ -445,6 +491,9 @@ pub const Tester = struct {
         var pictures = t.text.images.pictures();
         pictures.textures = t.ctx.textures.items;
         pictures.gradients = t.ctx.gradients.items;
+        const was = raster.time;
+        raster.time = @floatCast(t.ctx.time);
+        defer raster.time = was;
         raster.draw(out, t.instances.items, t.text.mask(), pictures, t.scale, t.ctx.theme.background);
         return out;
     }
@@ -459,10 +508,24 @@ pub const Tester = struct {
         t.renderer.syncSlug(&t.text.slug);
         t.renderer.textures = t.ctx.textures.items;
         t.renderer.gradients = t.ctx.gradients.items;
+        t.renderer.time = @floatCast(t.ctx.time);
         const was = t.renderer.sdr_white_scale;
         defer t.renderer.sdr_white_scale = was;
         t.renderer.sdr_white_scale = t.display_info.sdr_white_scale;
         return t.renderer.drawOffscreenLinear(gpa, t.instances.items, t.text.texture(), t.size, t.scale, t.ctx.theme.background);
+    }
+
+    /// Encodes the last frame into the app's own MTLTexture `target`, in
+    /// its MTLCommandBuffer `cmd`, with no commit, wait or readback
+    /// (`Renderer.encodeInto`): a view shown in an app's Metal scene each
+    /// frame. False on the CPU renderer, or when nothing was encoded.
+    pub fn encodeInto(t: *Tester, cmd: *anyopaque, target: *anyopaque) bool {
+        if (comptime portable) return false;
+        t.renderer.syncImages(&t.text.images);
+        t.renderer.textures = t.ctx.textures.items;
+        t.renderer.gradients = t.ctx.gradients.items;
+        t.renderer.time = @floatCast(t.ctx.time);
+        return t.renderer.encodeInto(@ptrCast(cmd), @ptrCast(target), t.instances.items, t.text.texture(), t.size, t.ctx.theme.background);
     }
 
     /// Runs a script of steps separated by `;` (`tester_script.zig` lists

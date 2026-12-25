@@ -13,17 +13,26 @@
 //! newest), the target API's platform in it, and needs Java for apksigner
 //! and keytool.
 const std = @import("std");
+const theme = @import("theme.zig");
 
 pub const Options = struct {
     /// The name under the icon ("Gallery").
     name: []const u8,
     /// The application id ("dev.nanoui.gallery"): yours, reverse DNS.
     id: []const u8,
+    /// A Java NativeActivity subclass. Supply its fully qualified name and source.
+    activity: ?struct { name: []const u8, source: std.Build.LazyPath } = null,
     version: []const u8 = "1.0",
     /// Each release's must be higher than the last's.
     version_code: u32 = 1,
-    /// The launcher's icon (a PNG); Android's default without.
+    /// The launcher's bitmap icon (a PNG). Also the fallback below API 26.
     icon: ?std.Build.LazyPath = null,
+    /// An optional layered launcher icon on API 26 and newer.
+    adaptive_icon: ?AdaptiveIcon = null,
+    /// The window's color from launch to the app's first frame: Android
+    /// 12's splash screen around the icon, then the window behind the app's
+    /// surface. The system theme's (near black or near white) when null.
+    launch_background: ?LaunchBackground = null,
     /// What the app may do. nanoui.http needs the network.
     permissions: []const []const u8 = &.{"android.permission.INTERNET"},
     /// The Android the app is made for (its behaviors), whose platform
@@ -32,6 +41,23 @@ pub const Options = struct {
     /// A release's key; the debug key (Android Studio's, or one made for
     /// nanoui) when null.
     keystore: ?Keystore = null,
+};
+
+pub const AdaptiveIcon = struct {
+    /// A transparent PNG with the artwork centered in the adaptive safe area.
+    foreground: std.Build.LazyPath,
+    /// An opaque PNG covering the full adaptive layer.
+    background: std.Build.LazyPath,
+    /// Optional PNG alpha mask for themed launchers on API 33 and newer.
+    monochrome: ?std.Build.LazyPath = null,
+};
+
+/// Colors as `ui.Color.hex` takes them (0xRRGGBB): an app gives its
+/// theme's background, as `.{ .light = 0xf5f5f7, .dark = 0x1c1c1e }` for
+/// nanoui's own.
+pub const LaunchBackground = struct {
+    light: u24,
+    dark: u24,
 };
 
 pub const Keystore = struct {
@@ -72,6 +98,8 @@ pub fn library(b: *std.Build, opts: LibraryOptions) *std.Build.Step.Compile {
     lib.use_llvm = true;
     lib.use_lld = true;
     lib.link_z_max_page_size = 16384;
+    // Android tombstones use the ELF build ID to identify the symbol file.
+    lib.build_id = .sha1;
     return lib;
 }
 
@@ -268,6 +296,8 @@ pub fn linkNdk(b: *std.Build, lib: *std.Build.Step.Compile, sdk: Sdk) bool {
 /// `main`, as a path in the cache.
 pub fn apk(b: *std.Build, lib: *std.Build.Step.Compile, opts: Options) std.Build.LazyPath {
     const target = lib.root_module.resolved_target.?.result;
+    if (opts.adaptive_icon != null and target.os.version_range.linux.android < 26 and opts.icon == null)
+        return failed(b, lib, "adaptive_icon needs an icon bitmap fallback when min SDK is below 26");
     const sdk = Sdk.find(b) orelse return failed(b, lib, "no Android SDK (see above)");
     if (!linkNdk(b, lib, sdk)) return failed(b, lib, b.fmt("the NDK at {s} has no libraries for {s} at API level {d}", .{ sdk.ndk, @tagName(target.cpu.arch), target.os.version_range.linux.android }));
     if (opts.target_api < 34) return failed(b, lib, b.fmt("target_api {d}: 34 at least (the manifest's attributes are 34's)", .{opts.target_api}));
@@ -276,8 +306,21 @@ pub fn apk(b: *std.Build, lib: *std.Build.Step.Compile, opts: Options) std.Build
     // The manifest and the theme, compiled and linked by aapt2.
     const files = b.addWriteFiles();
     const manifest = files.add("AndroidManifest.xml", manifestXml(b, lib.name, target, opts));
-    _ = files.add("res/values/themes.xml", themes);
+    _ = files.add("res/values/themes.xml", theme.themeXml(opts.launch_background != null));
+    if (opts.launch_background) |colors| {
+        _ = files.add("res/values/launch_background.xml", theme.launchBackgroundXml(b.allocator, colors.light));
+        _ = files.add("res/values-night/launch_background.xml", theme.launchBackgroundXml(b.allocator, colors.dark));
+    }
     if (opts.icon) |icon| _ = files.addCopyFile(icon, "res/mipmap/icon.png");
+    if (opts.adaptive_icon) |icon| {
+        _ = files.addCopyFile(icon.foreground, "res/drawable-nodpi/icon_foreground.png");
+        _ = files.addCopyFile(icon.background, "res/drawable-nodpi/icon_background.png");
+        _ = files.add("res/mipmap-anydpi-v26/icon.xml", adaptiveIconXml(false));
+        if (icon.monochrome) |mono| {
+            _ = files.addCopyFile(mono, "res/drawable-nodpi/icon_monochrome.png");
+            _ = files.add("res/mipmap-anydpi-v33/icon.xml", adaptiveIconXml(true));
+        }
+    }
     const compile = b.addSystemCommand(&.{ sdk.tool(b, "aapt2"), "compile", "--dir" });
     compile.addDirectoryArg(files.getDirectory().path(b, "res"));
     compile.addArg("-o");
@@ -302,6 +345,29 @@ pub fn apk(b: *std.Build, lib: *std.Build.Step.Compile, opts: Options) std.Build
     add.addFileArg(base);
     add.addArg(abi(target).?);
     add.addArtifactArg(lib);
+    if (opts.activity) |activity| {
+        const platform_jar: std.Build.LazyPath = .{ .cwd_relative = jar };
+        // -Xlint:-options: newer JDKs warn that release 8 is obsolete.
+        const javac = b.addSystemCommand(&.{ "javac", "--release", "8", "-Xlint:-options", "-classpath" });
+        javac.addFileArg(platform_jar);
+        javac.addArg("-d");
+        const classes = javac.addOutputDirectoryArg("classes");
+        javac.addFileArg(activity.source);
+        const d8 = b.addSystemCommand(&.{ sdk.tool(b, "d8"), "--min-api" });
+        d8.addArg(b.fmt("{d}", .{target.os.version_range.linux.android}));
+        d8.addArg("--lib");
+        d8.addFileArg(platform_jar);
+        d8.addArg("--output");
+        const dex = d8.addOutputDirectoryArg("dex");
+        const jar_classes = b.addSystemCommand(&.{ "jar", "--create", "--file" });
+        const java_archive = jar_classes.addOutputFileArg("activity.jar");
+        jar_classes.addArg("-C");
+        jar_classes.addDirectoryArg(classes);
+        jar_classes.addArg(".");
+        d8.addFileArg(java_archive);
+        add.addArg("--dex");
+        add.addFileArg(dex.path(b, "classes.dex"));
+    }
 
     // Signed with the schemes apksigner picks for the minimum API level.
     const sign = b.addSystemCommand(&.{ sdk.tool(b, "apksigner"), "sign", "--ks" });
@@ -339,37 +405,36 @@ fn failed(b: *std.Build, lib: *std.Build.Step.Compile, why: []const u8) std.Buil
     return lib.getEmittedBin();
 }
 
-/// A full-screen theme of the system's, light or dark with it, which
-/// AlertDialogs follow too; bars see-through over the app's view.
-const themes =
+fn adaptiveIconXml(comptime has_monochrome: bool) []const u8 {
+    return
     \\<?xml version="1.0" encoding="utf-8"?>
-    \\<resources>
-    \\  <style name="NanoUI" parent="@android:style/Theme.DeviceDefault.DayNight">
-    \\    <item name="android:windowActionBar">false</item>
-    \\    <item name="android:windowNoTitle">true</item>
-    \\    <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
-    \\    <item name="android:statusBarColor">@android:color/transparent</item>
-    \\    <item name="android:navigationBarColor">@android:color/transparent</item>
-    \\  </style>
-    \\</resources>
+    \\<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    \\  <background android:drawable="@drawable/icon_background"/>
+    \\  <foreground android:drawable="@drawable/icon_foreground"/>
     \\
-;
+    ++ (if (has_monochrome) "  <monochrome android:drawable=\"@drawable/icon_monochrome\"/>\n" else "") ++ "</adaptive-icon>\n";
+}
 
-/// The manifest: NativeActivity loading the app's library, every change
-/// of configuration the app's own (no restart on rotation or dark mode),
-/// Back the app's (Android 16 makes it the system's unless asked).
+/// The manifest: NativeActivity (or the app's subclass of it) loading the
+/// app's library, every change of configuration the app's own (no restart
+/// on rotation or dark mode), Back the app's (Android 16 makes it the
+/// system's unless asked).
 pub fn manifestXml(b: *std.Build, lib_name: []const u8, target: std.Target, opts: Options) []const u8 {
+    return manifestFor(b.allocator, lib_name, target.os.version_range.linux.android, opts);
+}
+
+fn manifestFor(gpa: std.mem.Allocator, lib_name: []const u8, min_api: u32, opts: Options) []const u8 {
     var permissions: std.ArrayList(u8) = .empty;
-    for (opts.permissions) |p| permissions.print(b.allocator, "  <uses-permission android:name=\"{s}\"/>\n", .{escape(b.allocator, p)}) catch @panic("OOM");
-    return b.fmt(
+    for (opts.permissions) |p| permissions.print(gpa, "  <uses-permission android:name=\"{s}\"/>\n", .{escape(gpa, p)}) catch @panic("OOM");
+    return std.fmt.allocPrint(gpa,
         \\<?xml version="1.0" encoding="utf-8"?>
         \\<manifest xmlns:android="http://schemas.android.com/apk/res/android"
         \\    package="{s}" android:versionCode="{d}" android:versionName="{s}">
         \\  <uses-sdk android:minSdkVersion="{d}" android:targetSdkVersion="{d}"/>
         \\  <uses-feature android:glEsVersion="0x00030000" android:required="false"/>
-        \\{s}  <application android:label="{s}" android:hasCode="false" android:extractNativeLibs="false"
+        \\{s}  <application android:label="{s}" android:hasCode="{s}" android:extractNativeLibs="false"
         \\      android:theme="@style/NanoUI" android:enableOnBackInvokedCallback="false"{s}>
-        \\    <activity android:name="android.app.NativeActivity" android:exported="true"
+        \\    <activity android:name="{s}" android:exported="true"
         \\        android:launchMode="singleTask" android:windowSoftInputMode="adjustResize"
         \\        android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|density|screenSize|smallestScreenSize|layoutDirection|colorMode|grammaticalGender|fontWeightAdjustment">
         \\      <meta-data android:name="android.app.lib_name" android:value="{s}"/>
@@ -382,16 +447,18 @@ pub fn manifestXml(b: *std.Build, lib_name: []const u8, target: std.Target, opts
         \\</manifest>
         \\
     , .{
-        escape(b.allocator, opts.id),
+        escape(gpa, opts.id),
         opts.version_code,
-        escape(b.allocator, opts.version),
-        target.os.version_range.linux.android,
+        escape(gpa, opts.version),
+        min_api,
         opts.target_api,
         permissions.items,
-        label(b, opts.name),
-        if (opts.icon != null) " android:icon=\"@mipmap/icon\"" else "",
-        escape(b.allocator, lib_name),
-    });
+        label(gpa, opts.name),
+        if (opts.activity != null) "true" else "false",
+        if (opts.icon != null or opts.adaptive_icon != null) " android:icon=\"@mipmap/icon\"" else "",
+        escape(gpa, if (opts.activity) |activity| activity.name else "android.app.NativeActivity"),
+        escape(gpa, lib_name),
+    }) catch @panic("OOM");
 }
 
 /// `s` in an XML attribute.
@@ -410,9 +477,9 @@ fn escape(gpa: std.mem.Allocator, s: []const u8) []const u8 {
 
 /// The app's name as a label: escaped, and as text even where it starts
 /// as a resource would ("@string/...", "?attr").
-fn label(b: *std.Build, name: []const u8) []const u8 {
-    const e = escape(b.allocator, name);
-    return if (e.len > 0 and (e[0] == '@' or e[0] == '?')) b.fmt("\\{s}", .{e}) else e;
+fn label(gpa: std.mem.Allocator, name: []const u8) []const u8 {
+    const e = escape(gpa, name);
+    return if (e.len > 0 and (e[0] == '@' or e[0] == '?')) std.fmt.allocPrint(gpa, "\\{s}", .{e}) catch @panic("OOM") else e;
 }
 
 /// A step that installs `apk` on the device adb sees (an emulator, a
@@ -422,6 +489,7 @@ pub fn runOnDevice(b: *std.Build, apk_path: std.Build.LazyPath, opts: Options, n
     run.addFileArg(nanoui_root.path(b, "tools/android/run.sh"));
     run.addFileArg(apk_path);
     run.addArg(opts.id);
+    if (opts.activity) |activity| run.setEnvironmentVariable("ANDROID_APK_ACTIVITY", activity.name);
     run.setEnvironmentVariable("ANDROID_HOME", (Sdk.find(b) orelse return run).root);
     run.has_side_effects = true;
     return run;
@@ -438,4 +506,48 @@ test "versions compare number by number" {
     try std.testing.expect(newer("android-36.1", "android-36"));
     try std.testing.expect(!newer("29.0.14206865", "30.0.16248370"));
     try std.testing.expect(newer("android-36", "android-9"));
+}
+
+test "a custom activity is named in the manifest, with code" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const plain = manifestFor(gpa, "gallery", 28, .{ .name = "Gallery", .id = "dev.nanoui.gallery" });
+    try std.testing.expect(std.mem.indexOf(u8, plain, "android:hasCode=\"false\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "<activity android:name=\"android.app.NativeActivity\"") != null);
+    const custom = manifestFor(gpa, "gallery", 28, .{
+        .name = "Gallery",
+        .id = "dev.nanoui.gallery",
+        .activity = .{ .name = "dev.nanoui.gallery.Main", .source = .{ .cwd_relative = "Main.java" } },
+    });
+    try std.testing.expect(std.mem.indexOf(u8, custom, "android:hasCode=\"true\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, custom, "<activity android:name=\"dev.nanoui.gallery.Main\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, custom, "android.app.NativeActivity") == null);
+    // The library NativeActivity loads is the same either way.
+    try std.testing.expect(std.mem.indexOf(u8, custom, "android:name=\"android.app.lib_name\" android:value=\"gallery\"") != null);
+}
+
+test "the manifest names the adaptive launcher icon without a legacy bitmap" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const xml = manifestFor(arena.allocator(), "gallery", 28, .{
+        .name = "Gallery",
+        .id = "dev.nanoui.gallery",
+        .adaptive_icon = .{
+            .foreground = .{ .cwd_relative = "foreground.png" },
+            .background = .{ .cwd_relative = "background.png" },
+        },
+    });
+    try std.testing.expect(std.mem.indexOf(u8, xml, "android:icon=\"@mipmap/icon\"") != null);
+}
+
+test "adaptive icons include a monochrome layer only in the themed variant" {
+    const standard = adaptiveIconXml(false);
+    const themed = adaptiveIconXml(true);
+    for ([_][]const u8{ standard, themed }) |xml| {
+        try std.testing.expect(std.mem.indexOf(u8, xml, "@drawable/icon_foreground") != null);
+        try std.testing.expect(std.mem.indexOf(u8, xml, "@drawable/icon_background") != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, standard, "monochrome") == null);
+    try std.testing.expect(std.mem.indexOf(u8, themed, "@drawable/icon_monochrome") != null);
 }

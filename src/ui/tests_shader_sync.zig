@@ -21,9 +21,7 @@ const Source = struct {
 const sources = [_]Source{
     .{ .name = "Metal", .code = @embedFile("shader.metal") },
     .{ .name = "OpenGL", .code = @embedFile("shader.glsl") },
-    // HLSL currently has no shadow dither. Remove
-    // allowances as those features land; stale allowances fail too.
-    .{ .name = "D3D11", .code = @embedFile("shader.hlsl") ++ "\n" ++ @embedFile("corner_sdf.hlsl"), .missing = &dither },
+    .{ .name = "D3D11", .code = @embedFile("shader.hlsl") ++ "\n" ++ @embedFile("corner_sdf.hlsl") },
     .{ .name = "CPU", .code = @embedFile("raster.zig") ++ "\n" ++ @embedFile("raster_shapes.zig") },
     .{ .name = "WebGPU", .code = @embedFile("shader.wgsl") ++ "\n" ++ @embedFile("shader_shapes.wgsl") },
     .{ .name = "WebGL2", .code = @embedFile("webgl2.glsl") ++ "\n" ++ @embedFile("webgl2_shapes.glsl") },
@@ -62,6 +60,46 @@ fn hasNumber(code: []const u8, wanted: []const u8) bool {
         } else i += 1;
     }
     return false;
+}
+
+test "renderers that paint spin apply it from time" {
+    try checkTimeTokens("spin-from-time", &.{
+        .{ .name = "Metal", .code = @embedFile("shader.metal"), .token = "xf.y * time" },
+        .{ .name = "OpenGL", .code = @embedFile("shader.glsl"), .token = "a_xf.y * time" },
+        .{ .name = "WebGPU", .code = @embedFile("shader.wgsl"), .token = "xf.y * params.time" },
+        .{ .name = "D3D11", .code = @embedFile("shader.hlsl"), .token = "xf.y * time" },
+        .{ .name = "CPU", .code = @embedFile("raster_xform.zig"), .token = "spin_pulse.angle(i, raster.time)" },
+    });
+}
+
+test "renderers that paint pulse apply it from time" {
+    try checkTimeTokens("pulse-from-time", &.{
+        .{ .name = "Metal", .code = @embedFile("shader.metal"), .token = "time / i.pulse.x" },
+        .{ .name = "OpenGL", .code = @embedFile("shader.glsl"), .token = "time / a_pulse.x" },
+        .{ .name = "WebGPU", .code = @embedFile("shader.wgsl"), .token = "params.time / i.pulse.x" },
+        .{ .name = "D3D11", .code = @embedFile("shader.hlsl"), .token = "time / a.pulse.x" },
+        .{ .name = "CPU", .code = @embedFile("raster_xform.zig"), .token = "spin_pulse.pulse(i, raster.time)" },
+    });
+}
+
+const TimeToken = struct {
+    name: []const u8,
+    code: []const u8,
+    token: []const u8,
+    issue: ?u32 = null,
+};
+
+fn checkTimeTokens(kind: []const u8, cases: []const TimeToken) !void {
+    const expect_issue = @import("expect_issue.zig");
+    for (cases) |case| {
+        const found = std.mem.indexOf(u8, case.code, case.token) != null;
+        if (case.issue) |n| {
+            try expect_issue.open(n, !found, case.name);
+        } else if (!found) {
+            std.debug.print("{s}: missing {s} token {s}\n", .{ case.name, kind, case.token });
+            return error.ShaderSpinDrift;
+        }
+    }
 }
 
 test "shader coefficient checks ignore comments and match whole numbers" {

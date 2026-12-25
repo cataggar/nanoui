@@ -5,11 +5,13 @@ const w = @import("win32.zig");
 const App = @import("app.zig").App;
 const Surface = @import("surface.zig").Surface;
 const window_types = @import("../window_types.zig");
-const page_request = @import("../page_request.zig");
 const Page = @import("../page_webview2.zig").Page;
 const drop_files = @import("drop_files.zig");
 const iconFrame = @import("icon.zig").iconFrame;
 const chrome = @import("chrome.zig");
+const buttons = @import("caption.zig");
+const page_edges = @import("page_edges.zig");
+const page_dock = @import("../page_webview2_dock.zig");
 const place = @import("window_place.zig");
 const tabs = @import("../window_tabs_none.zig");
 
@@ -43,6 +45,15 @@ pub const PageDropPhase = window_types.PageDropPhase;
 pub const PageDropOffer = window_types.PageDropOffer;
 pub const PageDropEvent = window_types.PageDropEvent;
 pub const PageFileDrop = window_types.PageFileDrop;
+pub const PageFileDrag = window_types.PageFileDrag;
+pub const PageDownloadRequest = window_types.PageDownloadRequest;
+pub const PageDownloadStatus = window_types.PageDownloadStatus;
+pub const PageDownloadResult = window_types.PageDownloadResult;
+pub const PageDownloadDestination = window_types.PageDownloadDestination;
+pub const PageDownload = window_types.PageDownload;
+pub const PageNavigationDecision = window_types.PageNavigationDecision;
+pub const PageNavigationRequest = window_types.PageNavigationRequest;
+pub const PageNavigationPolicy = window_types.PageNavigationPolicy;
 pub const Content = window_types.Content;
 pub const TitleBar = window_types.TitleBar;
 pub const Callback = window_types.Callback(Window);
@@ -56,6 +67,8 @@ const class_name = std.unicode.utf8ToUtf16LeStringLiteral("NanoUIWindow");
 var registered = false;
 
 pub const Window = struct {
+    pub const Timer = @import("window_timer.zig").Timer;
+    pub const after = @import("window_timer.zig").after;
     pub const performClose = tabs.performClose;
     pub const addTab = tabs.addTab;
     pub const tabCount = tabs.tabCount;
@@ -64,6 +77,7 @@ pub const Window = struct {
     pub const moveTab = tabs.moveTab;
 
     app: *App,
+    main_thread: ?std.Thread.Id = null,
     /// Null when headless (snapshots).
     hwnd: ?w.HWND = null,
     /// `Options.icon`'s frames, owned by the window and freed in `finish`.
@@ -71,12 +85,18 @@ pub const Window = struct {
     icon_small: ?w.HICON = null,
     surface: ?*Surface = null,
     title_bar: TitleBar = .default,
+    auto_caption: bool = false,
+    resizable: bool = true,
+    caption: ?buttons.Bar = null,
+    /// A page's resize borders, where the window has no frame of its own.
+    edges: ?page_edges.Edges = null,
     on_close: ?Callback = null,
     should_close: ?ShouldClose = null,
     on_resize: ?Callback = null,
     on_key: ?Callback = null,
     on_fullscreen: ?Callback = null,
     closed: bool = false,
+    close_pending: bool = false,
     full_screen: bool = false,
     view: ?ui.View = null,
     /// The page, when the window shows one instead of native UI.
@@ -92,6 +112,18 @@ pub const Window = struct {
     /// `Options.transparent`: the frame is the window, alpha and all
     /// (`layered.zig`).
     transparent: bool = false,
+    backdrop: window_types.Backdrop = .none,
+    backdrop_tint: window_types.BackdropTint = .{},
+    /// Made to present through DirectComposition, for its whole life.
+    ///
+    /// Not "has a material now": this is fixed at creation, because
+    /// `WS_EX_NOREDIRECTIONBITMAP` is what decides whether the DWM allocates a
+    /// redirection surface, and it decides at `CreateWindowExW`. Clearing the
+    /// style afterwards does not make that surface appear; setting it again
+    /// does not make it go away. So the presentation is a property of the
+    /// window, and the material — which can change at any moment — is only
+    /// what the DWM draws behind it.
+    composition: bool = false,
     /// Whether the title bar was last made dark; null until it is set.
     title_bar_dark: ?bool = null,
     /// `Options.decorations`: false is a `WS_POPUP`.
@@ -109,16 +141,35 @@ pub const Window = struct {
     /// Resizing changes geometry only, never the foreground window.
     pub const set_size_flags: u32 = w.SWP_NOMOVE | w.SWP_NOZORDER | w.SWP_NOACTIVATE;
 
+    pub const isMaximized = chrome.maximized;
+
+    /// Windows 11 21H2+ for Mica, 22H2+ for Acrylic and Tabbed.
+    /// Switching on a material requires a composition window from creation.
+    pub fn supportsBackdrop(self: *const Window, b: window_types.Backdrop) bool {
+        return b == .none or (self.composition and @import("backdrop.zig").supported(b));
+    }
+
+    pub fn effectiveBackdrop(self: *const Window) window_types.Backdrop {
+        return self.backdrop;
+    }
+
+    pub fn setBackdrop(self: *Window, b: window_types.Backdrop, tint: window_types.BackdropTint) void {
+        chrome.setBackdrop(self, b, tint);
+    }
+
     pub fn create(app: *App, options: Options) !*Window {
         const self = try app.gpa.create(Window);
         errdefer app.gpa.destroy(self);
-        self.* = .{ .app = app, .title_bar = options.title_bar, .on_close = options.on_close, .should_close = options.should_close, .on_resize = options.on_resize, .on_key = options.on_key, .on_fullscreen = options.on_fullscreen, .width = options.width, .height = options.height, .theme = options.theme, .min_width = options.min_width, .min_height = options.min_height, .opacity = options.opacity, .transparent = options.transparent and !options.decorations, .decorations = options.decorations };
+        const material = if (app.gui) @import("backdrop.zig").effective(options.backdrop) else .none;
+        self.* = .{ .app = app, .main_thread = std.Thread.getCurrentId(), .title_bar = options.title_bar, .on_close = options.on_close, .should_close = options.should_close, .on_resize = options.on_resize, .on_key = options.on_key, .on_fullscreen = options.on_fullscreen, .width = options.width, .height = options.height, .theme = options.theme, .min_width = options.min_width, .min_height = options.min_height, .opacity = options.opacity, .transparent = options.transparent and !options.decorations and !material.isMaterial(), .decorations = options.decorations, .backdrop = material, .backdrop_tint = options.backdrop_tint };
         // A page is made once the window it fills exists, below.
         var page_options: ?PageOptions = null;
         switch (options.content) {
             .page => |p| page_options = p,
             .view => |v| self.view = v,
         }
+        self.auto_caption = chrome.chromeless(self) and !options.hide_caption_buttons;
+        self.resizable = options.resizable;
         if (!app.gui) return self;
         if (options.frame_autosave) |n| self.autosave = try app.gpa.dupe(u8, n);
         errdefer if (self.autosave) |n| app.gpa.free(n);
@@ -128,24 +179,30 @@ pub const Window = struct {
             if (w.RegisterClassExW(&wc) == 0) return error.RegisterClass;
             registered = true;
         }
-        if (self.view) |view| {
-            self.surface = try Surface.create(self, view, options.theme);
+        if (self.view != null) {
+            self.surface = try Surface.create(self, buttons.nativeView(self), options.theme);
             errdefer if (self.surface) |s| s.destroy();
             // The system caption's height, until the view sets its own band.
             if (chrome.chromeless(self)) self.surface.?.ctx.title_bar_height = chrome.title_bar_height;
         }
         var title: [512]u16 = undefined;
-        // A borderless window is `WS_POPUP`: no title bar, no frame, and the
-        // client area is the whole window. `WS_OVERLAPPEDWINDOW` otherwise, which
-        // is titled, resizable, and has the system menu and minimise/maximise.
-        var style: u32 = if (options.decorations) w.WS_OVERLAPPEDWINDOW else w.WS_POPUP;
+        // Windows 11: a custom title bar must reserve the captionless frame
+        // even when a composition-ready window starts with no material.
+        // The frame is fixed at creation. The actual material stays unchanged.
+        const frame_backdrop = if (options.composition_ready) .auto else options.backdrop;
+        var style: u32 = chrome.baseStyle(options.decorations, options.title_bar, frame_backdrop);
         if (options.decorations and !options.resizable) style &= ~@as(u32, w.WS_THICKFRAME | w.WS_MAXIMIZEBOX);
         // The extended style: out of the taskbar and Alt-Tab, and layered for an
         // opacity below 1. `WS_EX_LAYERED` is what makes
         // `SetLayeredWindowAttributes` do anything at all.
         var ex: u32 = 0;
         if (options.skip_taskbar) ex |= w.WS_EX_TOOLWINDOW;
-        if (options.opacity < 1 or self.transparent) ex |= w.WS_EX_LAYERED;
+        // Which way it presents, decided here and never revisited:
+        // `chrome.backdropExStyle` is the rule, and a material present at
+        // creation is what asks for the composition chain. The material may be
+        // switched off later; the window keeps presenting the same way.
+        self.composition = (self.backdrop.isMaterial() or options.composition_ready) and !self.transparent;
+        ex = chrome.backdropExStyle(ex, self.composition, options.opacity < 1 or self.transparent);
         // Topmost at birth: asking for it later (`SetWindowPos`) is demoted
         // for a background process, a style it was created with never is.
         if (options.always_on_top) ex |= w.WS_EX_TOPMOST;
@@ -178,11 +235,14 @@ pub const Window = struct {
                 error.WebView2Missing => {
                     std.log.warn("nanoui: no WebView2 for this window: showing a notice instead", .{});
                     self.view = @import("window_notice.zig").fallbackView(p.url);
-                    self.surface = Surface.create(self, self.view.?, options.theme) catch null;
+                    self.surface = Surface.create(self, buttons.nativeView(self), options.theme) catch null;
                 },
                 else => return err,
             }
         }
+        if (self.auto_caption and self.page != null)
+            buttons.Bar.attach(self) catch |err| std.log.warn("nanoui: no caption buttons ({t}, Win32 error {d})", .{ err, w.GetLastError() });
+        page_edges.Edges.update(self);
         if (!app.flags.hidden and options.visible) self.show();
         return self;
     }
@@ -197,19 +257,29 @@ pub const Window = struct {
     /// comes back at 1 (`surface_gpu.zig` has the gate).
     pub fn setOpacity(self: *Window, opacity: f64) void {
         self.opacity = std.math.clamp(opacity, 0, 1);
-        // A transparent window's frames carry the opacity themselves:
-        // `SetLayeredWindowAttributes` would stop `UpdateLayeredWindow`.
-        if (self.transparent) {
+        // Three ways a window can be dimmed, and a window has exactly one of
+        // them for its whole life:
+        //
+        //   * `transparent`: the frames carry alpha, and `UpdateLayeredWindow`
+        //     takes it straight to the DWM;
+        //   * a composition window: its chain carries alpha too, so its frames
+        //     are cleared to this opacity (`surface_gpu.clearColour`) and
+        //     `SetLayeredWindowAttributes` cannot touch it;
+        //   * anything else: `WS_EX_LAYERED` and `SetLayeredWindowAttributes`,
+        //     which is the only lever left.
+        //
+        // The first two were made with the style they need. The third gains
+        // `WS_EX_LAYERED` below, and only while it is translucent.
+        if (self.transparent or self.composition) {
             if (self.surface) |s| s.requestFrame();
             return;
         }
         const h = self.hwnd orelse return;
-        if (self.opacity < 1) {
-            const ex = w.GetWindowLongPtrW(h, w.GWL_EXSTYLE);
-            if (@as(u32, @bitCast(@as(i32, @truncate(ex)))) & w.WS_EX_LAYERED == 0) {
-                // Layering is what makes the alpha below do anything at all.
-                _ = w.SetWindowLongPtrW(h, w.GWL_EXSTYLE, ex | w.WS_EX_LAYERED);
-            }
+        // Layering is what makes the alpha below do anything at all. A window
+        // made plain has it only from here, and only while it is translucent.
+        const ex = w.GetWindowLongPtrW(h, w.GWL_EXSTYLE);
+        if (@as(u32, @bitCast(@as(i32, @truncate(ex)))) & w.WS_EX_LAYERED == 0) {
+            _ = w.SetWindowLongPtrW(h, w.GWL_EXSTYLE, ex | w.WS_EX_LAYERED);
         }
         const alpha: u8 = @intFromFloat(@round(self.opacity * 255));
         _ = w.SetLayeredWindowAttributes(h, 0, alpha, w.LWA_ALPHA);
@@ -217,24 +287,39 @@ pub const Window = struct {
         if (self.surface) |s| s.requestFrame();
     }
 
+    /// Native frames update the title bar as they draw. A page has no surface.
+    pub fn setTheme(self: *Window, theme: ?ui.Theme) void {
+        if (@import("../ui/theme.zig").sameChoice(self.theme, theme)) return;
+        self.theme = theme;
+        if (self.surface) |s| {
+            s.theme_override = theme;
+            // WM_SETTINGCHANGE was ignored while the window forced a theme.
+            if (theme == null) s.system_theme_dark = @import("desktop.zig").isDark();
+            self.redraw();
+        } else {
+            if (self.hwnd != null) self.setTitleBarDark(if (theme) |t| t.dark else @import("desktop.zig").isDark());
+            // Two themes can be as dark and have other colours.
+            if (self.caption) |*bar| bar.paint(self);
+            // Last: the window can close during a call into WebView2.
+            page_dock.refreshBackground(self);
+        }
+    }
+
     /// A dark title bar for a dark theme, as the system draws its own windows
     /// in dark mode. Versions of Windows without it keep a light one.
     pub fn setTitleBarDark(self: *Window, dark: bool) void {
         if (self.title_bar_dark == dark) return;
         const h = self.hwnd orelse return;
-        const value: w.BOOL = @intFromBool(dark);
+        var value: w.BOOL = @intFromBool(dark);
         _ = w.DwmSetWindowAttribute(h, w.DWMWA_USE_IMMERSIVE_DARK_MODE, &value, @sizeOf(w.BOOL));
         self.title_bar_dark = dark;
-    }
-
-    fn of(hwnd: w.HWND) ?*Window {
-        const p = w.GetWindowLongPtrW(hwnd, w.GWLP_USERDATA);
-        if (p == 0) return null;
-        return @ptrFromInt(@as(usize, @bitCast(p)));
+        if (self.caption) |*bar| bar.paint(self);
+        chrome.applyBackdrop(self);
     }
 
     fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi) w.LRESULT {
         const self = of(hwnd) orelse return w.DefWindowProcW(hwnd, msg, wp, lp);
+        if (@import("automation.zig").message(self, msg, wp, lp)) |result| return result;
         if (msg == w.WM_DESTROY) {
             _ = w.SetWindowLongPtrW(hwnd, w.GWLP_USERDATA, 0);
             self.finish();
@@ -246,12 +331,23 @@ pub const Window = struct {
         // the window open — an unsaved-document question, or a window that only
         // hides.
         if (msg == w.WM_CLOSE) {
+            // A clipboard provider can pump messages inside the view.
+            // Repost only once the frame is over, outside that nested loop.
+            if (self.surface) |s| if (s.in_frame) {
+                self.close_pending = true;
+                return 0;
+            };
             if (self.should_close) |sc| {
                 if (!sc.func(sc.ctx, self)) return 0;
             }
             self.destroyNow();
             return 0;
         }
+        // The app came to the foreground or left it (`Options.on_active`).
+        if (msg == w.WM_ACTIVATEAPP) self.app.activeChanged(wp != 0);
+        if (msg == w.WM_SIZE) show_mod.sized(self, wp);
+        if (self.caption) |*bar| bar.changed(self, msg);
+        if (self.edges) |edges| edges.changed(self, msg);
         // A title bar the app draws: the frame's messages (`chrome.zig`).
         if (chrome.chromeless(self)) if (chrome.handle(self, hwnd, msg, wp, lp)) |r| return r;
         // A move or resize ended: the frame is kept (`frame_autosave`).
@@ -267,16 +363,14 @@ pub const Window = struct {
             mm.pt_min_track_size = .{ .x = @intFromFloat(@max(0, self.min_width) * s), .y = @intFromFloat(@max(0, self.min_height) * s) };
             // A borderless window maximises over the whole monitor, taskbar
             // and all: capped to the work area like a decorated one instead.
-            // `ptMaxPosition` is *monitor-relative* — the window manager
-            // remaps it onto whichever monitor the window maximises on — so
-            // the work area goes in as an offset from that monitor's origin,
-            // not as a screen position (which would be right only where the
-            // primary monitor's origin is the screen's). `ptMaxSize` is used
-            // as-is unless it covers the primary monitor, in which case the
-            // size difference between the monitors is added on — a maximise
-            // on a secondary bigger than the primary can overshoot the work
-            // area by that much. (Raymond Chen, "How does the window manager
-            // adjust ptMaxSize and ptMaxPosition for multiple monitors?")
+            // `ptMaxPosition` is written as an offset from the monitor's own
+            // origin rather than as a screen position. What the docs say is
+            // narrower: the values are "based on the position of the primary
+            // monitor" and "the window manager adjusts these values to
+            // compensate for differences between the primary monitor and the
+            // monitor that displays the window". Writing an offset is the
+            // reading that fits that adjustment, and is what works in practice
+            // across monitors; the docs do not spell the coordinate space out.
             const style: u32 = @bitCast(@as(i32, @truncate(w.GetWindowLongPtrW(hwnd, w.GWL_STYLE))));
             if (style & w.WS_CAPTION == 0) if (self.monitor()) |m| {
                 mm.pt_max_size = .{ .x = m.work.right - m.work.left, .y = m.work.bottom - m.work.top };
@@ -286,6 +380,7 @@ pub const Window = struct {
         }
         if (self.surface) |s| {
             const handled = s.handle(hwnd, msg, wp, lp);
+            if ((msg == w.WM_KEYDOWN or msg == w.WM_SYSKEYDOWN) and of(hwnd) != self) return 0;
             if (handled) |r| {
                 // After the surface has taken the size: the app hears about a
                 // resize once, when it is done — a drag reports at its end
@@ -315,7 +410,12 @@ pub const Window = struct {
             return 0;
         }
         // A page has no surface to follow the system's appearance: its title bar does here.
-        if (msg == w.WM_SETTINGCHANGE and self.surface == null and self.theme == null) self.setTitleBarDark(@import("desktop.zig").isDark());
+        if (msg == w.WM_SETTINGCHANGE and self.surface == null and self.theme == null) {
+            const was = self.title_bar_dark;
+            self.setTitleBarDark(@import("desktop.zig").isDark());
+            if (self.title_bar_dark != was) page_dock.refreshBackground(self);
+            return w.DefWindowProcW(hwnd, msg, wp, lp);
+        }
         if (self.page) |p| {
             // The window moved or changed size, or the monitor's scale did:
             // the webview covers the client area as it now is.
@@ -323,21 +423,6 @@ pub const Window = struct {
         }
         if ((msg == w.WM_SETFOCUS or msg == w.WM_KILLFOCUS) and self.on_key != null) self.onKey();
         return w.DefWindowProcW(hwnd, msg, wp, lp);
-    }
-
-    /// The page a posted message names (`postFlush`): the window's own or
-    /// a docked one, if it is still there.
-    pub fn pageFor(self: *Window, wp: w.WPARAM) ?*Page {
-        if (self.closed or wp == 0) return null;
-        if (self.page) |p| if (p.target.id == wp and !p.queue.dead) return p;
-        for (self.docked.items) |p| if (p.target.id == wp and !p.queue.dead) return p;
-        return null;
-    }
-
-    /// Asks WebView2 for every page of the window, once the loop runs.
-    pub fn startPages(self: *Window) void {
-        if (self.page) |p| p.start();
-        for (self.docked.items) |p| p.start();
     }
 
     fn onResize(self: *Window) void {
@@ -348,7 +433,7 @@ pub const Window = struct {
         if (self.on_key) |cb| cb.func(cb.ctx, self);
     }
 
-    fn onFullscreen(self: *Window) void {
+    pub fn onFullscreen(self: *Window) void {
         if (self.on_fullscreen) |cb| cb.func(cb.ctx, self);
     }
 
@@ -376,6 +461,11 @@ pub const Window = struct {
     fn finish(self: *Window) void {
         if (self.closed) return;
         self.closed = true;
+        if (self.caption) |*bar| bar.detach();
+        self.caption = null;
+        if (self.edges) |edges| edges.detach();
+        self.edges = null;
+        @import("window_timer.zig").close(self);
         // Where it was, for the next window made with its name.
         place.save(self);
         if (self.autosave) |n| self.app.gpa.free(n);
@@ -415,161 +505,54 @@ pub const Window = struct {
         self.finish();
     }
 
+    /// The pages this window holds: shown and docked (`window_pages.zig`).
+    pub const pageFor = @import("window_pages.zig").pageFor;
+    pub const startPages = @import("window_pages.zig").startPages;
+    pub const dockPage = @import("window_pages.zig").dockPage;
+    pub const undock = @import("window_pages.zig").undock;
+
     /// Closes now, destroying the window. From the message loop, or from `App`
     /// teardown where no loop is running any more.
     pub fn destroyNow(self: *Window) void {
         if (self.hwnd) |h| _ = w.DestroyWindow(h) else self.finish();
     }
 
-    pub fn minimize(self: *Window) void {
-        if (self.hwnd) |h| _ = w.ShowWindow(h, 6);
+    const show_mod = @import("window_show.zig");
+    pub const minimize = show_mod.minimize;
+    pub const zoom = show_mod.zoom;
+    pub const contentSize = show_mod.contentSize;
+    pub const setRenderScale = show_mod.setRenderScale;
+    pub const renderScale = show_mod.renderScale;
+    pub const setMinSize = show_mod.setMinSize;
+    pub const setResizable = place.setResizable;
+    pub const setAlwaysOnTop = place.setAlwaysOnTop;
+    pub const isFullScreen = show_mod.isFullScreen;
+    pub const setFullScreen = show_mod.setFullScreen;
+    pub const show = show_mod.show;
+    pub const hide = show_mod.hide;
+    pub const justHidden = show_mod.justHidden;
+    pub const isVisible = show_mod.isVisible;
+    pub const focus = show_mod.focus;
+    pub const isFocused = show_mod.isFocused;
+    pub const redraw = show_mod.redraw;
+    pub const setTitle = show_mod.setTitle;
+    pub const setPageUrl = show_mod.setPageUrl;
+    pub const loadPageRequest = show_mod.loadPageRequest;
+    pub const showPage = show_mod.showPage;
+    pub const nativeView = show_mod.nativeView;
+    pub const logFrame = show_mod.logFrame;
+
+    /// The current press of this window's opted-in page. UI thread only.
+    pub fn pageFileDragGesture(self: *const Window) ?window_types.PageFileDrag.Gesture {
+        const p = self.page orelse return null;
+        return p.fileDragGesture();
     }
 
-    pub fn zoom(self: *Window) void {
-        const h = self.hwnd orelse return;
-        _ = w.ShowWindow(h, if (w.IsZoomed(h) != 0) 9 else 3);
-        self.onFullscreen();
-    }
-
-    pub fn contentSize(self: *Window) [2]f64 {
-        const s = self.surface orelse return .{ self.width, self.height };
-        return .{ s.size.w, s.size.h };
-    }
-
-    pub fn setMinSize(self: *Window, width: f64, height: f64) void {
-        self.min_width = width;
-        self.min_height = height;
-    }
-
-    pub fn setResizable(self: *Window, on: bool) void {
-        const h = self.hwnd orelse return;
-        const style = w.GetWindowLongPtrW(h, w.GWL_STYLE);
-        const bits: isize = w.WS_THICKFRAME | w.WS_MAXIMIZEBOX;
-        const next = if (on) style | bits else style & ~bits;
-        if (next == style) return;
-        _ = w.SetWindowLongPtrW(h, w.GWL_STYLE, next);
-        // The frame is recomputed from the style: without this the border a
-        // resizable frame needs only appears at the next resize.
-        _ = w.SetWindowPos(h, null, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0020); // no move, no size, frame changed
-    }
-
-    pub fn setAlwaysOnTop(self: *Window, on: bool) void {
-        const h = self.hwnd orelse return;
-        const topmost: isize = if (on) -1 else -2;
-        _ = w.SetWindowPos(h, @ptrFromInt(@as(usize, @bitCast(topmost))), 0, 0, 0, 0, 0x0001 | 0x0002);
-        // The call only *asks*: Windows demotes a background process — it
-        // succeeds, the window goes as high as it may, and the style stays as
-        // it was. The style itself is set directly: a style change is not a
-        // z-order change, so it is never demoted.
-        const ex = w.GetWindowLongPtrW(h, w.GWL_EXSTYLE);
-        const has = ex & w.WS_EX_TOPMOST != 0;
-        if (has == on) return;
-        const next = if (on) ex | w.WS_EX_TOPMOST else ex & ~@as(isize, w.WS_EX_TOPMOST);
-        _ = w.SetWindowLongPtrW(h, w.GWL_EXSTYLE, next);
-        // A frame changed, nothing moved or reordered: the style above takes.
-        _ = w.SetWindowPos(h, null, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020);
-    }
-
-    pub fn isFullScreen(self: *Window) bool {
-        return self.full_screen;
-    }
-
-    pub fn setFullScreen(self: *Window, on: bool) void {
-        self.full_screen = on;
-        if (self.hwnd) |h| _ = w.ShowWindow(h, if (on) 3 else 9);
-        self.onFullscreen();
-    }
-
-    pub fn show(self: *Window) void {
-        const h = self.hwnd orelse return;
-        // Maximized, if the kept placement was (`window_place.restore`).
-        _ = w.ShowWindow(h, if (self.restore_maximized) 3 else 5);
-        self.restore_maximized = false;
-        _ = w.SetForegroundWindow(h);
-        _ = w.SetFocus(h);
-    }
-
-    pub fn hide(self: *Window) void {
-        if (self.hwnd) |h| _ = w.ShowWindow(h, 0);
-    }
-
-    /// Popovers are macOS's: none hides itself here.
-    pub fn justHidden(_: *Window) bool {
-        return false;
-    }
-
-    pub fn isVisible(self: *Window) bool {
-        const h = self.hwnd orelse return false;
-        return w.IsWindowVisible(h) != 0;
-    }
-
-    pub fn focus(self: *Window) void {
-        if (self.hwnd) |h| _ = w.SetForegroundWindow(h);
-    }
-
-    pub fn isFocused(self: *Window) bool {
-        const h = self.hwnd orelse return false;
-        return w.GetForegroundWindow() == h;
-    }
-
-    pub fn redraw(self: *Window) void {
-        if (self.surface) |s| s.requestFrame();
-    }
-
-    pub fn setTitle(self: *Window, title: []const u8) void {
-        const h = self.hwnd orelse return;
-        var buf: [512]u16 = undefined;
-        _ = w.SetWindowTextW(h, w.wide(&buf, title));
-    }
-
-    /// Points a page's window at `url`: a path from the app's assets, or an
-    /// absolute `http(s)://` one. No effect on a native-UI window.
-    pub fn setPageUrl(self: *Window, url: []const u8) void {
-        if (self.page) |p| p.load(url);
-    }
-
-    /// Starts an explicit GET navigation with optional per-request headers.
-    pub fn loadPageRequest(self: *Window, req: PageRequest) page_request.Error!void {
-        if (self.closed) return error.NoPage;
+    /// Starts a copy-only page file drag. UI thread only.
+    pub fn startPageFileDrag(self: *Window, offer: window_types.PageFileDrag) !void {
         const p = self.page orelse return error.NoPage;
-        return p.loadRequest(req);
+        try p.startFileDrag(offer);
     }
-
-    /// Shows entry `i` of `PageOptions.pages` (the bar's buttons).
-    pub fn showPage(self: *Window, i: usize) void {
-        const p = self.page orelse return;
-        if (i >= p.queue.options.pages.len) return;
-        p.load(p.queue.options.pages[i].url);
-    }
-
-    /// A web page docked in this native-UI window: a WebView2 child of its
-    /// HWND, its own bridge, the app's services, freed with the window.
-    /// Place it with `Page.setFrame` (from the surface's `after_frame`),
-    /// show and hide it with `Page.show`/`hide`.
-    pub fn dockPage(self: *Window, options: PageOptions) !*Page {
-        const h = self.hwnd orelse return error.NoWindow;
-        var o = options;
-        if (o.parent == null) o.parent = @ptrCast(h);
-        // The page's view is a child window: the frame's own painting
-        // must leave it alone.
-        const style = w.GetWindowLongPtrW(h, w.GWL_STYLE);
-        if (style & ws_clipchildren == 0) _ = w.SetWindowLongPtrW(h, w.GWL_STYLE, style | ws_clipchildren);
-        const p = try Page.create(self, o);
-        errdefer p.destroy();
-        try self.docked.append(self.app.gpa, p);
-        if (self.app.running) p.start();
-        return p;
-    }
-
-    /// A docked page going away (`Page.destroy`): out of the list.
-    pub fn undock(self: *Window, p: *Page) void {
-        for (self.docked.items, 0..) |item, i| if (item == p) {
-            _ = self.docked.swapRemove(i);
-            return;
-        };
-    }
-
-    const ws_clipchildren: isize = 0x02000000;
 
     const SendJob = struct { msg: []u8 };
 
@@ -586,15 +569,19 @@ pub const Window = struct {
             self.app.gpa.destroy(job);
         }
     }
-
-    pub fn nativeView(self: *Window) ?NativeView {
-        const v = self.view orelse return null;
-        if (self.surface) |s| if (s.size.w > 0) return .{ .view = v, .width = s.size.w, .height = s.size.h, .scale = s.scale, .theme = self.theme };
-        return .{ .view = v, .width = @floatCast(self.width), .height = @floatCast(self.height), .scale = @floatCast(self.dpiScale()), .theme = self.theme };
-    }
-
-    pub fn logFrame(self: *Window) void {
-        const f = self.frame();
-        std.debug.print("nanoui: window {x} frame {d} {d} {d} {d}\n", .{ @intFromPtr(self), f.x, f.y, f.width, f.height });
-    }
 };
+
+pub fn of(hwnd: w.HWND) ?*Window {
+    const p = w.GetWindowLongPtrW(hwnd, w.GWLP_USERDATA);
+    if (p == 0) return null;
+    return @ptrFromInt(@as(usize, @bitCast(p)));
+}
+
+pub fn endFrame(surface: *Surface) void {
+    surface.in_frame = false;
+    const self = surface.window;
+    if (self.close_pending) {
+        self.close_pending = false;
+        self.close();
+    }
+}

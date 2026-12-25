@@ -30,6 +30,42 @@ fn add(family: []const u8, advance: u16, o: ui.FontFaceOptions) !void {
     try ui.registerFontFace(gpa, opts);
 }
 
+test "CJK glyphs keep their weight when the same text is shaped repeatedly" {
+    const fontdb = @import("tt/fontdb.zig");
+    const gpa = testing.allocator;
+    const bold_bytes = try testfont.build(gpa, .{
+        .family = "Noto Sans CJK SC",
+        .weight = 700,
+        .ranges = &.{.{ 0x4f60, 0x4f60 }},
+    });
+    defer gpa.free(bold_bytes);
+    const light_bytes = try testfont.build(gpa, .{
+        .family = "Noto Sans CJK SC",
+        .weight = 300,
+        .ranges = &.{.{ 0x4f60, 0x4f60 }},
+    });
+    defer gpa.free(light_bytes);
+
+    var db = fontdb.Db.init(gpa, testing.io);
+    defer db.deinit();
+    db.scanned = true;
+    db.bundled = registry.registered().len;
+    db.addMemory(bold_bytes);
+    db.addMemory(light_bytes);
+
+    const bold = db.fallback(0x4f60, 700) orelse return error.MissingFallback;
+    try testing.expectEqual(@as(u16, 700), db.faces.items[bold].style.weight);
+    try testing.expectEqual(@as(usize, 1), db.found.count());
+
+    const light = db.fallback(0x4f60, 300) orelse return error.MissingFallback;
+    try testing.expect(bold != light);
+    try testing.expectEqual(@as(u16, 300), db.faces.items[light].style.weight);
+    try testing.expectEqual(@as(usize, 2), db.found.count());
+
+    try testing.expectEqual(@as(?u32, bold), db.fallback(0x4f60, 700));
+    try testing.expectEqual(@as(usize, 2), db.found.count());
+}
+
 test "a text is in the first family of its list that exists" {
     var s: Blank = .{};
     var t = try tester(&s);
@@ -93,6 +129,26 @@ test "a font that gives no family name has an empty one" {
     t.text.syncFonts();
     var buf: [64]u8 = undefined;
     try testing.expectEqualStrings("", t.text.familyName(.{ .size = 10, .family = "family-nameless" }, &buf));
+}
+
+test "a family name cut to a short buffer keeps whole characters" {
+    var s: Blank = .{};
+    var t = try tester(&s);
+    defer t.deinit();
+    defer ui.unregisterFontFamilies("family-cut");
+    const gpa = testing.allocator;
+    // One UTF-16 unit a byte: 0xc5 is "\u{00c5}", two bytes in UTF-8.
+    const bytes = try testfont.build(gpa, .{ .family = "Font \xc5" });
+    defer gpa.free(bytes);
+    try ui.registerFontFace(gpa, .{ .family = "family-cut", .bytes = bytes });
+    t.text.syncFonts();
+    const style: ui.TextStyle = .{ .size = 10, .family = "family-cut" };
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("Font \u{00c5}", t.text.familyName(style, &buf));
+    // Room for half of the last character: none of it, or no name.
+    const cut = t.text.familyName(style, buf[0..6]);
+    try testing.expect(std.unicode.utf8ValidateSlice(cut));
+    try testing.expect(std.mem.startsWith(u8, "Font ", cut));
 }
 
 test "each character goes to the face of its range, per CSS's unicode-range" {
@@ -210,7 +266,7 @@ test "zoom scales a family's text, and rich text carries families" {
     const rich = text_mod.rich;
     const spans = [_]ui.Span{.{ .start = 1, .end = 2, .family = "family-zz" }};
     try testing.expect(rich.styled(&spans));
-    try testing.expectApproxEqAbs(@as(f32, 15), rich.layout(&t.text, "ab", style, &spans, 0).width, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 15), rich.layout(t.text, "ab", style, &spans, 0).width, 0.01);
 }
 
 test "a font made bold and italic where it has no such face still draws, and its advance stays" {
@@ -281,4 +337,115 @@ test "an installed family and the generic names find fonts on a Mac" {
 
 test {
     _ = registry;
+}
+
+test "wrapped text aligns each line within its assigned width" {
+    const Scene = struct {
+        text_align: ui.TextAlign = .start,
+        fn view(s: *@This(), c: *ui.Context) void {
+            ui.text(c, "WWWW\nI", .{ .wrap = true, .text_align = s.text_align });
+        }
+        fn starts(t: *const ui.Tester) [2]f32 {
+            const glyph = @import("gpu.zig").Kind.text;
+            var out: [2]f32 = @splat(std.math.inf(f32));
+            var first_y: ?f32 = null;
+            for (t.instances.items) |i| {
+                if (i.kind != glyph) continue;
+                if (first_y == null) first_y = i.rect[1];
+                const line: usize = if (i.rect[1] > first_y.? + 5) 1 else 0;
+                out[line] = @min(out[line], i.rect[0]);
+            }
+            return out;
+        }
+    };
+    var scene: Scene = .{};
+    var t: ui.Tester = undefined;
+    try t.init(testing.allocator, .init(&scene, Scene.view), .{ .width = 125, .height = 80, .scale = 1 });
+    defer t.deinit();
+    const start = Scene.starts(&t);
+    scene.text_align = .center;
+    t.frame();
+    const center = Scene.starts(&t);
+    scene.text_align = .end;
+    t.frame();
+    const end = Scene.starts(&t);
+    for (0..2) |line| {
+        try testing.expect(end[line] > center[line] and center[line] > start[line]);
+        try testing.expectApproxEqAbs((end[line] - start[line]) / 2, center[line] - start[line], 1.0);
+    }
+    try testing.expect(end[1] - start[1] > end[0] - start[0]);
+}
+
+test "the painted width aligns a rich ellipsized line" {
+    const Scene = struct {
+        align_end: bool = false,
+        fn view(s: *@This(), c: *ui.Context) void {
+            ui.richText(c, "Variable width\nThe next line", &.{.{ .start = 0, .end = 14, .mono = true }}, .{
+                .wrap = true,
+                .max_lines = 1,
+                .text_align = if (s.align_end) .end else .start,
+            });
+        }
+        fn left(t: *const ui.Tester) f32 {
+            const glyph = @import("gpu.zig").Kind.text;
+            var x = std.math.inf(f32);
+            for (t.instances.items) |i| if (i.kind == glyph) {
+                x = @min(x, i.rect[0]);
+            };
+            return x;
+        }
+    };
+    var scene: Scene = .{};
+    var t: ui.Tester = undefined;
+    try t.init(testing.allocator, .init(&scene, Scene.view), .{ .width = 210, .height = 70, .scale = 1 });
+    defer t.deinit();
+    const start = Scene.left(&t);
+    scene.align_end = true;
+    t.frame();
+    const n = for (t.ctx.nodes.items) |node| {
+        if (node.content == .text) break node;
+    } else return error.MissingText;
+    const painted = n.content.text;
+    const line = painted.lines[0];
+    const shaped = text_mod.rich.layout(t.text, painted.str[line.start..line.end], painted.style, painted.spans, line.start);
+    try testing.expectApproxEqAbs(n.rect.w - shaped.width, Scene.left(&t) - start, 1.0);
+}
+
+test "view font defaults survive a live palette change" {
+    var s: Blank = .{};
+    var t: ui.Tester = undefined;
+    const configured = ui.View.init(&s, Blank.view).withFontDefaults(.{
+        .proportional = "default-serif",
+        .monospace = "default-mono",
+    });
+    defer ui.unregisterFontFamilies("default-serif");
+    defer ui.unregisterFontFamilies("default-mono");
+    defer ui.unregisterFontFamilies("default-override");
+    try add("default-serif", 500, .{ .family = "" });
+    try add("default-mono", 800, .{ .family = "" });
+    try add("default-override", 1000, .{ .family = "" });
+    try t.init(testing.allocator, configured, .{ .theme = ui.Theme.light });
+    defer t.deinit();
+
+    for ([_]ui.Theme{ ui.Theme.light, ui.Theme.dark_theme }) |theme| {
+        t.theme = theme;
+        t.frame();
+        try testing.expectEqual(theme.dark, t.ctx.theme.dark);
+        try testing.expectApproxEqAbs(@as(f32, 10), t.text.width("ab", .{ .size = 10 }), 0.01);
+        try testing.expectApproxEqAbs(@as(f32, 16), t.text.width("ab", .{ .size = 10, .mono = true }), 0.01);
+        try testing.expectApproxEqAbs(@as(f32, 20), t.text.width("ab", .{ .size = 10, .family = "default-override" }), 0.01);
+        try testing.expectApproxEqAbs(@as(f32, 10), t.text.width("ab", .{ .size = 10, .family = "Missing view font fixture" }), 0.01);
+        try testing.expect(!t.text.hasFamily("Missing view font fixture"));
+    }
+
+    t.theme.font = "default-override";
+    t.frame();
+    try testing.expectApproxEqAbs(@as(f32, 20), t.text.width("ab", .{ .size = 10 }), 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 16), t.text.width("ab", .{ .size = 10, .mono = true }), 0.01);
+
+    t.theme.font = "Missing view font fixture";
+    t.frame();
+    const fallback = t.text.width("ab", .{ .size = 10 });
+    const system = t.text.width("ab", .{ .size = 10, .system_font = true });
+    try testing.expectApproxEqAbs(system, fallback, 0.01);
 }

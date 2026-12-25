@@ -30,6 +30,7 @@ pub const Api = struct {
     webkit_security_manager_register_uri_scheme_as_cors_enabled: *const fn (manager: Obj, scheme: Str) callconv(.c) void,
     webkit_web_view_get_type: *const fn () callconv(.c) usize,
     webkit_web_view_load_uri: *const fn (view: Obj, uri: Str) callconv(.c) void,
+    webkit_web_view_get_uri: *const fn (view: Obj) callconv(.c) OptStr,
     webkit_web_view_get_settings: *const fn (view: Obj) callconv(.c) Obj,
     webkit_web_view_get_user_content_manager: *const fn (view: Obj) callconv(.c) Obj,
     webkit_web_view_evaluate_javascript: *const fn (view: Obj, script: [*]const u8, length: isize, world: OptStr, source_uri: OptStr, cancellable: ?Obj, callback: ?*anyopaque, data: ?*anyopaque) callconv(.c) void,
@@ -56,24 +57,62 @@ pub const RequestApi = struct {
     webkit_web_view_load_request: *const fn (view: Obj, request: Obj) callconv(.c) void,
     webkit_navigation_policy_decision_get_navigation_action: *const fn (decision: Obj) callconv(.c) ?Obj,
     webkit_navigation_action_get_request: *const fn (action: Obj) callconv(.c) ?Obj,
+    webkit_navigation_action_is_redirect: *const fn (action: Obj) callconv(.c) c_int,
     webkit_policy_decision_ignore: *const fn (decision: Obj) callconv(.c) void,
     soup_message_headers_replace: *const fn (hdrs: Obj, name: Str, value: Str) callconv(.c) void,
+    soup_message_headers_get_one: *const fn (hdrs: Obj, name: Str) callconv(.c) OptStr,
 };
 
 /// WebKitGTK 6.0's own: the profile is a network session.
 pub const Api6 = struct {
+    // GdkRGBA uses four floats in GTK 4 and four doubles in GTK 3.
+    webkit_web_view_set_background_color: *const fn (view: Obj, rgba: *const [4]f32) callconv(.c) void,
+    webkit_web_view_get_background_color: *const fn (view: Obj, rgba: *[4]f32) callconv(.c) void,
     webkit_web_context_new: *const fn () callconv(.c) Obj,
     webkit_network_session_new: *const fn (data: Str, cache: Str) callconv(.c) Obj,
-    webkit_network_session_new_ephemeral: *const fn () callconv(.c) Obj,
+    webkit_network_session_new_ephemeral: *const fn () callconv(.c) ?Obj,
 };
 
 /// WebKitGTK 4.x's own: the profile is a data manager, and script messages
 /// arrive wrapped.
 pub const Api4x = struct {
-    webkit_web_context_new_with_website_data_manager: *const fn (manager: Obj) callconv(.c) Obj,
+    webkit_web_view_set_background_color: *const fn (view: Obj, rgba: *const [4]f64) callconv(.c) void,
+    webkit_web_view_get_background_color: *const fn (view: Obj, rgba: *[4]f64) callconv(.c) void,
+    webkit_web_context_new_with_website_data_manager: *const fn (manager: Obj) callconv(.c) ?Obj,
     webkit_website_data_manager_get_type: *const fn () callconv(.c) usize,
-    webkit_website_data_manager_new_ephemeral: *const fn () callconv(.c) Obj,
+    webkit_website_data_manager_new_ephemeral: *const fn () callconv(.c) ?Obj,
     webkit_javascript_result_get_js_value: *const fn (result: Obj) callconv(.c) Obj,
+};
+
+/// Host-controlled downloads (`PageOptions.download`, `page_download.zig`):
+/// the same in 4.x and 6.0, where 2.40 made `decide-destination` answerable
+/// later and `webkit_download_set_destination` take an absolute path in both.
+/// Only `download-started`'s source differs: the view's web context in 4.x,
+/// its network session in 6.0 (`DownloadSource6`).
+pub const DownloadApi = struct {
+    webkit_web_view_get_context: *const fn (view: Obj) callconv(.c) ?Obj,
+    webkit_download_get_web_view: *const fn (download: Obj) callconv(.c) ?Obj,
+    webkit_download_get_request: *const fn (download: Obj) callconv(.c) ?Obj,
+    webkit_download_get_response: *const fn (download: Obj) callconv(.c) ?Obj,
+    webkit_download_set_destination: *const fn (download: Obj, destination: Str) callconv(.c) void,
+    webkit_download_set_allow_overwrite: *const fn (download: Obj, allowed: c_int) callconv(.c) void,
+    webkit_download_cancel: *const fn (download: Obj) callconv(.c) void,
+    webkit_uri_request_get_uri: *const fn (request: Obj) callconv(.c) OptStr,
+    webkit_uri_response_get_uri: *const fn (response: Obj) callconv(.c) OptStr,
+    webkit_uri_response_get_suggested_filename: *const fn (response: Obj) callconv(.c) OptStr,
+    webkit_uri_response_get_mime_type: *const fn (response: Obj) callconv(.c) OptStr,
+    webkit_uri_response_get_content_length: *const fn (response: Obj) callconv(.c) u64,
+    webkit_uri_response_get_http_headers: *const fn (response: Obj) callconv(.c) ?Obj,
+    soup_message_headers_get_one: *const fn (headers: Obj, name: Str) callconv(.c) OptStr,
+    g_quark_try_string: *const fn (name: Str) callconv(.c) u32,
+    webkit_response_policy_decision_get_response: *const fn (decision: Obj) callconv(.c) ?Obj,
+    webkit_response_policy_decision_is_mime_type_supported: *const fn (decision: Obj) callconv(.c) c_int,
+    webkit_response_policy_decision_is_main_frame_main_resource: *const fn (decision: Obj) callconv(.c) c_int,
+    webkit_policy_decision_download: *const fn (decision: Obj) callconv(.c) void,
+};
+
+pub const DownloadSource6 = struct {
+    webkit_web_view_get_network_session: *const fn (view: Obj) callconv(.c) ?Obj,
 };
 
 pub var api: Api = undefined;
@@ -81,11 +120,15 @@ pub var v6: Api6 = undefined;
 pub var v4x: Api4x = undefined;
 pub var req_api: RequestApi = undefined;
 pub var has_request_api = false;
+pub var dl_api: DownloadApi = undefined;
+pub var dl6: DownloadSource6 = undefined;
+pub var has_download_api = false;
 /// WebKitGTK 6.0 is loaded (else 4.1 or 4.0).
 pub var six = false;
 /// 6.0 is here, and bubblewrap can't run for it (`sandboxFails`).
 pub var blocked = false;
 var state: enum { untried, loaded, missing } = .untried;
+var library: ?*anyopaque = null;
 var sandbox_fails: ?bool = null;
 
 const name6 = "libwebkitgtk-6.0.so.4";
@@ -96,6 +139,8 @@ const names4x = [_][*:0]const u8{ "libwebkit2gtk-4.1.so.0", "libwebkit2gtk-4.0.s
 /// but only with 6.0 and only where its sandbox can start; many machines have
 /// GTK 4 and only 4.1.
 pub fn prepare() void {
+    // Loading WebKitGTK can load GTK before gtk.load() does.
+    gtk.protectStartupEnvp();
     const three = gtk.wantsThree();
     const six_here = !three and open(name6) != null;
     if (six_here and !sandboxFails()) return;
@@ -167,16 +212,37 @@ pub fn load() bool {
         }
         if (!table(Api, lib, &api) or !table(Api6, lib, &v6)) return false;
         six = true;
+        library = lib;
         has_request_api = optionalTable(RequestApi, lib, &req_api);
+        has_download_api = optionalTable(DownloadApi, lib, &dl_api) and optionalTable(DownloadSource6, lib, &dl6);
     } else {
         const lib = for (names4x) |n| {
             if (open(n)) |l| break l;
         } else return false;
         if (!table(Api, lib, &api) or !table(Api4x, lib, &v4x)) return false;
+        library = lib;
         has_request_api = optionalTable(RequestApi, lib, &req_api);
+        has_download_api = optionalTable(DownloadApi, lib, &dl_api);
     }
     state = .loaded;
     return true;
+}
+
+/// Whether pages take `prefers-color-scheme` from GtkSettings' older dark
+/// preference: until 2.54, which reads GTK 4.20's color scheme instead.
+pub fn readsOldPreference() bool {
+    return state == .loaded and number("webkit_get_minor_version") < 54;
+}
+
+/// Whether pages read the color scheme and still wait for the older
+/// preference to change: 2.54.0 and 2.54.1.
+pub fn missesColorScheme() bool {
+    return state == .loaded and number("webkit_get_minor_version") == 54 and number("webkit_get_micro_version") < 2;
+}
+
+fn number(comptime name: [:0]const u8) c_uint {
+    const get: *const fn () callconv(.c) c_uint = @ptrCast(@alignCast(std.c.dlsym(library, name) orelse return 0));
+    return get();
 }
 
 fn optionalTable(comptime T: type, lib: *anyopaque, out: *T) bool {

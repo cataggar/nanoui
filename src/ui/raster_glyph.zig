@@ -7,7 +7,7 @@ const raster = @import("raster.zig");
 const xform = @import("raster_xform.zig");
 const Mask = raster.Mask;
 const blend = raster.blend;
-const clipCover = raster.clipCover;
+const clipCover = raster.clipAndPulse;
 const unit = raster.unit;
 
 /// The atlas sampled as Metal's linear filter with clamped edges does.
